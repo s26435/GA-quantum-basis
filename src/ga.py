@@ -1,53 +1,74 @@
-import shutil
-from concurrent.futures import ProcessPoolExecutor, as_completed
-import math
-
-from typing import List, Tuple, Union, Optional
-
-from pathlib import Path
-
 import csv
-
-from src.util import (
-    lg,
-    make_initial_population_from_seed,
-    sanitize_blocks,
-    clear_molcas_work,
-)
-from src.globals import population_handle, BLOCKS
-from src.cache import CaseResult, CacheDatabase, hash_case_context
-from src.config import GA_cfg
-from src.model import PopGenerator, GaussianPolicy
-from src.energy import run_energy_case
-from src.parse_energy import main_with_return
+import math
+import shutil
+from concurrent.futures import Executor, ProcessPoolExecutor, as_completed
+from contextlib import nullcontext
+from dataclasses import dataclass
+from pathlib import Path
 
 import torch
 
+from src.build_input import parse_basis
+from src.cache import CacheDatabase, CaseResult, hash_case_context
+from src.config import GA_cfg
+from src.energy import run_energy_case
+from src.globals import BLOCKS, population_handle
+from src.model import GaussianPolicy, PopGenerator
+from src.parse_energy import main_with_return
+from src.util import (
+    clear_molcas_work,
+    lg,
+    make_initial_population_from_seed,
+    sanitize_blocks,
+)
+
+
+@dataclass
+class Candidate:
+    base_loss: float
+    energy: float
+    genome: torch.Tensor
+    mask: torch.Tensor
+    target: tuple[int, int]
+
+
+def update_best(archive, base_losses, energies, genomes, masks, generation, weight, floor):
+    # Equal lengths have the same slope. Keep separate candidates near the
+    # rejection floor, where a smaller weight can disqualify the leader.
+    for i, base in enumerate(base_losses):
+        if base is None:
+            continue
+        length = int(masks[i].sum().item())
+        key = (length, base if base <= floor else None)
+        if key not in archive or base < archive[key].base_loss:
+            archive[key] = Candidate(
+                base,
+                float(energies[i]),
+                genomes[i].detach().clone(),
+                masks[i].detach().clone(),
+                (generation, i),
+            )
+
+    scores = ((c.base_loss + weight * n, c) for (n, _), c in archive.items())
+    eligible = ((score, c) for score, c in scores if score > floor)
+    return min(eligible, key=lambda pair: pair[0], default=None)
+
 
 class GA:
-    """
-    Genetic Algorithm object
-
-    :param config: configuration object
-    :type config: GA_cfg
-    """
-
-    def __init__(self, config: GA_cfg):
-        """
-        Constructor for GA
-
-        :param config: configuration object
-        :type config: GA_cfg
-        """
-
+    def __init__(self, config: GA_cfg, *, executor: Executor | None = None):
+        self.executor = executor
         self.cfg = config
+        self.template = Path(config.input_path).read_text(encoding="utf-8")
+        sizes = [b.size for b in parse_basis(self.template.splitlines(True))]
+        if sizes != list(config.blocks or BLOCKS) or sum(sizes) != config.genome_size:
+            raise ValueError(f"INPUT blocks {sizes} differ from configured GA dimensions")
         self.device = config.device
 
         self.baseline = None
         self.baseline_beta = 0.9
 
-        self._last_sanitized_population: Optional[torch.Tensor] = None
-        self._last_sanitized_masks: Optional[torch.Tensor] = None
+        self._last_sanitized_population: torch.Tensor | None = None
+        self._last_sanitized_masks: torch.Tensor | None = None
 
         self.energy_cache = CacheDatabase(config.db_path)
         self.n_elite = max(1, int(self.cfg.elite_frac * self.cfg.population_size))
@@ -87,9 +108,7 @@ class GA:
         )
 
         if not Path(self.cfg.model_load_path).exists() and self.cfg.model_from_file:
-            raise FileNotFoundError(
-                f"Model checkpoint file not found: {self.cfg.model_load_path}"
-            )
+            raise FileNotFoundError(f"Model checkpoint file not found: {self.cfg.model_load_path}")
 
         if self.cfg.model_from_file:
             ckpt = torch.load(self.cfg.model_load_path, map_location=self.cfg.device)
@@ -104,19 +123,11 @@ class GA:
         self.err_ema_beta = 0.9
 
         self._cmocorr_refs_by_sig: dict[str, str] = {}
-        self._resolved_cmocorr_ref_orb: Optional[str] = None
-        self._last_raw_energies: Optional[torch.Tensor] = None
+        self._resolved_cmocorr_ref_orb: str | None = None
+        self._last_raw_energies: torch.Tensor | None = None
 
-    def _mask_signature(self, mask: Union[List[bool], torch.Tensor]) -> str:
-        """
-        Signature of sanitized mask. Because sanitize_blocks packs active orbitals to the front of each block,
-        this signature uniquely determines active basis structure.
-
-        :param mask: target mask
-        :type mask: List[bool] | torch.Tensor
-        :return: mask signature
-        :rtype: str
-        """
+    def _mask_signature(self, mask: list[bool] | torch.Tensor) -> str:
+        """Sanitized masks pack active orbitals at the start of each block."""
         if isinstance(mask, torch.Tensor):
             mask = (mask.detach().cpu() > 0.5).to(torch.uint8).tolist()
 
@@ -146,7 +157,7 @@ class GA:
     def _register_reference_for_signature(
         self,
         sig: str,
-        orbital_file: Union[str, Path],
+        orbital_file: str | Path,
         overwrite: bool = False,
     ):
         src = Path(orbital_file).resolve()
@@ -162,25 +173,23 @@ class GA:
         shutil.copy2(src, dst)
         self._cmocorr_refs_by_sig[sig] = str(dst.resolve())
 
-    def _pick_reference_for_signature(self, sig: str) -> Optional[str]:
+    def _pick_reference_for_signature(self, sig: str) -> str | None:
         if not self.cfg.cmocorr_enabled:
             return None
         return self._cmocorr_refs_by_sig.get(sig)
 
-    def _prepare_case_files(self, target_dir: Path, use_cmocorr_input: bool = False):
+    def _prepare_case_files(self, target_dir: Path):
         target_dir.mkdir(parents=True, exist_ok=True)
         base = Path(__file__).resolve().parent
 
-        input_file = "INPUT_CMOCORR" if use_cmocorr_input else "INPUT"
-        input_src = base.parent / input_file
-        shutil.copy2(input_src, target_dir / "INPUT.template")
+        (target_dir / "INPUT.template").write_text(self.template, encoding="utf-8")
         shutil.copy2(base / "build_input.py", target_dir / "build_input.py")
         shutil.copy2(base / "parse_energy.py", target_dir / "parse_energy.py")
 
         if self.cfg.cmocorr_enabled:
             shutil.copy2(base / "parse_cmocorr.py", target_dir / "parse_cmocorr.py")
 
-    def _resolve_cmocorr_reference(self, seed_alphas: List[float]):
+    def _resolve_cmocorr_reference(self, seed_alphas: list[float]):
         if not self.cfg.cmocorr_enabled:
             self._cmocorr_refs_by_sig = {}
             self._resolved_cmocorr_ref_orb = None
@@ -194,9 +203,7 @@ class GA:
         if self.cfg.cmocorr_ref_orb is not None:
             p = Path(self.cfg.cmocorr_ref_orb).expanduser().resolve()
             if not p.exists():
-                raise FileNotFoundError(
-                    f"CMOCORR reference orbital file not found: {p}"
-                )
+                raise FileNotFoundError(f"CMOCORR reference orbital file not found: {p}")
 
             self._cmocorr_refs_by_sig[seed_sig] = str(p)
             self._resolved_cmocorr_ref_orb = str(p)
@@ -224,7 +231,7 @@ class GA:
             )
 
         ref_dir = Path(self.cfg.cmocorr_reference_dir).resolve()
-        self._prepare_case_files(ref_dir, use_cmocorr_input=False)
+        self._prepare_case_files(ref_dir)
 
         molcas_cmd = getattr(self.cfg, "molcas_cmd", self.cfg.molcas_dir)
 
@@ -280,295 +287,142 @@ class GA:
             self.cfg.log_level,
         )
 
-    def fitness(
-        self, population: torch.Tensor, pop_mask: torch.Tensor, case: str
-    ) -> torch.Tensor:
-        """
-        Fitness function for population.
+    def fitness(self, population: torch.Tensor, pop_mask: torch.Tensor, case: str) -> torch.Tensor:
+        """Evaluate a batch using the same penalty weights for fresh and cached energies."""
 
-        total_loss = energy + lambda_mask * mask_len + lambda_cmocorr * orbital_penalty
-
-        CMOCORR reference is chosen by sanitized mask signature, not by mask length.
-        If a new valid individual with unseen signature appears, its orbital file
-        becomes the reference for that signature for future evaluations.
-        """
-
-        B = population.size(0)
+        size = population.size(0)
         gen_dir = Path(self.cfg.work_root) / f"gen_{self._gen_idx:04d}"
         self._prepare_case_files(gen_dir)
-
         pop_cpu = population.detach().cpu()
         mask_cpu = pop_mask.detach().cpu()
-
-        alphas_all: List[List[float]] = []
-        mask_all: List[List[bool]] = []
-        mask_lens: List[int] = []
-        signatures: List[str] = []
-        ref_paths: List[Optional[str]] = []
-        keys: List[str] = []
-        cmocorr_enabled_flags: List[bool] = []
-
         mask_lambda = float(getattr(self, "_current_lambda", self.cfg.start_lambda))
+        penalty = 1e4
+        losses = [penalty] * size
+        raw_energies = [float("nan")] * size
+        base_losses = [None] * size
+        alphas_all, mask_all = [], []
+        pending = []
 
-        for i in range(B):
-            a = torch.exp(pop_cpu[i])
-            m_i = (mask_cpu[i] > 0.5).float()
+        def record(idx, energy, orbital_penalty):
+            base = energy + self.cfg.cmocorr_lambda * orbital_penalty
+            total = base + mask_lambda * sum(mask_all[idx])
+            if math.isfinite(total):
+                base_losses[idx] = base
+                if total > self.cfg.error_ground_truth:
+                    losses[idx] = total
+            if math.isfinite(energy):
+                raw_energies[idx] = energy
 
-            a_s, m_s = sanitize_blocks(a, m_i, lo=1e-6, hi=1e12, min_ratio=1.2)
-
-            alphas_i = a_s.tolist()
-            mask_i = [bool(x) for x in m_s.tolist()]
-            mask_len_i = int(sum(mask_i))
-            sig_i = self._mask_signature(mask_i)
-
-            ref_path_i = self._pick_reference_for_signature(sig_i)
-
-            cmocorr_enabled_i = bool(
-                self.cfg.cmocorr_enabled and ref_path_i is not None
+        # Resolve all references before any worker can register new orbitals.
+        for i in range(size):
+            alphas, mask = sanitize_blocks(
+                torch.exp(pop_cpu[i]),
+                (mask_cpu[i] > 0.5).float(),
+                blocks=self.cfg.blocks or BLOCKS,
+                lo=1e-6,
+                hi=1e12,
+                min_ratio=1.2,
             )
-
+            alphas_all.append(alphas.tolist())
+            mask_all.append(mask.bool().tolist())
+            if sum(mask_all[i]) < self.cfg.min_mask_size:
+                losses[i] = penalty * 10.0
+                continue
+            signature = self._mask_signature(mask_all[i])
+            reference = self._pick_reference_for_signature(signature)
             key = hash_case_context(
-                alphas=a_s,
-                mask=m_s,
+                alphas=alphas,
+                mask=mask,
                 template_path=gen_dir / "INPUT.template",
-                ref_orb_path=ref_path_i,
+                ref_orb_path=reference,
                 cmocorr_t1=self.cfg.cmocorr_t1,
                 cmocorr_t2=self.cfg.cmocorr_t2,
-                cmocorr_enabled=cmocorr_enabled_i,
+                cmocorr_enabled=reference is not None,
             )
-
-            alphas_all.append(alphas_i)
-            mask_all.append(mask_i)
-            mask_lens.append(mask_len_i)
-            signatures.append(sig_i)
-            ref_paths.append(ref_path_i)
-            keys.append(key)
-            cmocorr_enabled_flags.append(cmocorr_enabled_i)
-
-        losses: List[Optional[float]] = [None] * B
-        raw_energies: List[Optional[float]] = [None] * B
-
-        miss: List[
-            Tuple[
-                int,  # idx
-                List[float],  # alphas
-                List[bool],  # mask
-                int,  # mask_len
-                str,  # signature
-                Optional[str],  # ref_path
-                bool,  # cmocorr_enabled_i
-                str,  # cache_key
-            ]
-        ] = []
-
-        for i, key in enumerate(keys):
             hit = self.energy_cache.check(key)
-
-            if hit is None:
-                miss.append(
-                    (
-                        i,
-                        alphas_all[i],
-                        mask_all[i],
-                        mask_lens[i],
-                        signatures[i],
-                        ref_paths[i],
-                        cmocorr_enabled_flags[i],
-                        key,
-                    )
-                )
-                continue
-
-            total_loss = float(hit["total_loss"])
-            energy = float(hit["energy"])
-            valid = int(hit["valid"])
-
-            if math.isfinite(total_loss):
-                losses[i] = total_loss
-                raw_energies[i] = energy
+            if hit is not None and hit["valid"]:
+                record(i, hit["energy"], hit["orbital_penalty"])
             else:
-                miss.append(
-                    (
-                        i,
-                        alphas_all[i],
-                        mask_all[i],
-                        mask_lens[i],
-                        signatures[i],
-                        ref_paths[i],
-                        cmocorr_enabled_flags[i],
-                        key,
-                    )
-                )
+                pending.append((i, key, signature, reference))
 
-        penalty = 1e4
-
-        if miss:
+        if pending:
             python_bin = self.cfg.python_bin
             molcas_cmd = getattr(self.cfg, "molcas_cmd", self.cfg.molcas_dir)
             max_workers = max(1, int(self.cfg.local_max_workers))
 
-            miss_ok: List[
-                Tuple[
-                    int,
-                    List[float],
-                    List[bool],
-                    int,
-                    str,
-                    Optional[str],
-                    bool,
-                    str,
-                ]
-            ] = []
-
-            for (
-                idx,
-                alphas,
-                msk,
-                mask_len,
-                sig,
-                ref_path,
-                cmocorr_enabled_i,
-                key,
-            ) in miss:
-                if sum(msk) < self.cfg.min_mask_size:
-                    result = CaseResult(
-                        idx=idx,
-                        energy=float("nan"),
-                        valid=0,
-                        orbital_penalty=0.0,
-                        total_loss=penalty * 10.0,
-                        mask_len=sum(msk),
-                        orbital_file=None,
-                        run_out_path="",
-                        cmocorr_log_path=None,
-                        failure_reason="mask_too_small",
-                    )
-                    losses[idx] = result.total_loss
-                    raw_energies[idx] = float("nan")
-                    self.energy_cache.load(key, result)
-                else:
-                    miss_ok.append(
-                        (
-                            idx,
-                            alphas,
-                            msk,
-                            mask_len,
-                            sig,
-                            ref_path,
-                            cmocorr_enabled_i,
-                            key,
-                        )
-                    )
-
-            if miss_ok:
-                futures = {}
-
-                with ProcessPoolExecutor(max_workers=max_workers) as ex:
-                    for (
+            futures = {}
+            # The MPI pool belongs to the launcher and spans all generations.
+            pool = (
+                nullcontext(self.executor)
+                if self.executor is not None
+                else ProcessPoolExecutor(max_workers=max_workers)
+            )
+            with pool as ex:
+                for idx, key, signature, reference in pending:
+                    lg(f"Calculating fitness for {idx}...")
+                    fut = ex.submit(
+                        run_energy_case,
                         idx,
-                        alphas_i,
-                        mask_i,
-                        mask_len_i,
-                        sig_i,
-                        ref_path_i,
-                        cmocorr_enabled_i,
-                        cache_key,
-                    ) in miss_ok:
-                        lg(f"Calculating fitness for {idx}...")
-                        fut = ex.submit(
-                            run_energy_case,
-                            idx,
-                            alphas_i,
-                            mask_i,
-                            str(gen_dir),
-                            python_bin,
-                            molcas_cmd,
-                            self.cfg.molcas_root,
-                            case,
-                            mask_lambda,
-                            cmocorr_enabled_i,
-                            ref_path_i,
-                            self.cfg.cmocorr_t1,
-                            self.cfg.cmocorr_t2,
-                            self.cfg.cmocorr_lambda,
-                            self.cfg.cmocorr_fail_penalty,
-                            self.cfg.energy_run_timeout,
+                        alphas_all[idx],
+                        mask_all[idx],
+                        str(gen_dir),
+                        python_bin,
+                        molcas_cmd,
+                        self.cfg.molcas_root,
+                        case,
+                        mask_lambda,
+                        reference is not None,
+                        reference,
+                        self.cfg.cmocorr_t1,
+                        self.cfg.cmocorr_t2,
+                        self.cfg.cmocorr_lambda,
+                        self.cfg.cmocorr_fail_penalty,
+                        self.cfg.energy_run_timeout,
+                    )
+                    futures[fut] = key, signature, reference
+                for fut in as_completed(futures):
+                    cache_key, signature, reference = futures[fut]
+                    try:
+                        result: CaseResult = fut.result()
+                    except Exception as e:
+                        lg(
+                            f"Worker future crashed for signature={signature}: {e!r}",
+                            self.cfg.log_level,
                         )
-                        futures[fut] = (
-                            cache_key,
-                            sig_i,
-                            mask_len_i,
-                            cmocorr_enabled_i,
-                        )
-
-                    for fut in as_completed(futures):
-                        cache_key, sig_i, mask_len_i, cmocorr_enabled_i = futures[fut]
-
+                        continue
+                    idx = result.idx
+                    if not result.valid:
+                        continue
+                    record(idx, result.energy, result.orbital_penalty)
+                    self.energy_cache.load(cache_key, result)
+                    if (
+                        self.cfg.cmocorr_enabled
+                        and reference is None
+                        and result.valid == 1
+                        and math.isfinite(float(result.energy))
+                        and result.orbital_file is not None
+                        and signature not in self._cmocorr_refs_by_sig
+                    ):
                         try:
-                            result: CaseResult = fut.result()
-                        except Exception as e:
+                            self._register_reference_for_signature(
+                                sig=signature,
+                                orbital_file=result.orbital_file,
+                                overwrite=False,
+                            )
                             lg(
-                                f"Worker future crashed for signature={sig_i}: {e!r}",
+                                f"Registered new CMOCORR reference for signature={signature} "
+                                f"(mask_len={sum(mask_all[idx])}) from {result.orbital_file}",
                                 self.cfg.log_level,
                             )
-                            continue
+                        except Exception as e:
+                            lg(
+                                f"Failed to register CMOCORR reference for signature={signature}: {e!r}",
+                                self.cfg.log_level,
+                            )
 
-                        idx = result.idx
-
-                        losses[idx] = (
-                            float(result.total_loss)
-                            if math.isfinite(float(result.total_loss))
-                            else penalty
-                        )
-
-                        raw_energies[idx] = (
-                            float(result.energy)
-                            if math.isfinite(float(result.energy))
-                            else float("nan")
-                        )
-
-                        self.energy_cache.load(cache_key, result)
-                        if (
-                            self.cfg.cmocorr_enabled
-                            and (not cmocorr_enabled_i)
-                            and result.valid == 1
-                            and math.isfinite(float(result.energy))
-                            and result.orbital_file is not None
-                            and sig_i not in self._cmocorr_refs_by_sig
-                        ):
-                            try:
-                                self._register_reference_for_signature(
-                                    sig=sig_i,
-                                    orbital_file=result.orbital_file,
-                                    overwrite=False,
-                                )
-                                lg(
-                                    f"Registered new CMOCORR reference for signature={sig_i} "
-                                    f"(mask_len={mask_len_i}) from {result.orbital_file}",
-                                    self.cfg.log_level,
-                                )
-                            except Exception as e:
-                                lg(
-                                    f"Failed to register CMOCORR reference for signature={sig_i}: {e!r}",
-                                    self.cfg.log_level,
-                                )
-        
-        def is_below(gt) -> bool:
-            return gt <= self.cfg.error_ground_truth
-
-
-        out = [
-            penalty if (v is None or not math.isfinite(float(v)) or is_below(v)) else float(v)
-            for v in losses
-        ]
-
-        out_energy = [
-            float("nan") if (v is None or not math.isfinite(float(v))) else float(v)
-            for v in raw_energies
-        ]
-
+        self._last_base_losses = base_losses
         self._last_raw_energies = torch.tensor(
-            out_energy, dtype=torch.float32, device=population.device
+            raw_energies, dtype=torch.float32, device=population.device
         )
 
         self._last_sanitized_population = torch.log(
@@ -585,81 +439,37 @@ class GA:
             device=population.device,
         )
 
-        return torch.tensor(out, dtype=torch.float32, device=population.device)
+        return torch.tensor(losses, dtype=torch.float32, device=population.device)
 
     def lambda_from_error(self, err_abs):
-        return self.cfg.end_lambda + (
-            self.cfg.start_lambda - self.cfg.end_lambda
-        ) * max(
-            0.0,
-            min(
-                1.0,
-                (err_abs - self.cfg.error_end)
-                / (self.cfg.error_start - self.cfg.error_end),
-            ),
-        )
+        cfg = self.cfg
+        progress = (err_abs - cfg.error_end) / (cfg.error_start - cfg.error_end)
+        weight = max(0.0, min(1.0, progress))
+        return cfg.end_lambda + (cfg.start_lambda - cfg.end_lambda) * weight
 
     def _tournament_select(self, fit: torch.Tensor, n_select: int) -> torch.Tensor:
-        """
-        Docstring for _tournament_select
-
-        :param fit: tensor of energy values
-        :type fit: torch.Tensor
-        :param n_select: num of choosen genomes
-        :type n_select: int
-        :return: tensor of choosen genomes
-        :rtype: Tensor
-        """
         B = fit.size(0)
         k = self.cfg.tournament_k
         idx = torch.randint(0, B, (n_select, k), device=fit.device)
         cand_fit = fit[idx]
-        winners = idx[
-            torch.arange(n_select, device=fit.device), torch.argmin(cand_fit, dim=1)
-        ]
+        winners = idx[torch.arange(n_select, device=fit.device), torch.argmin(cand_fit, dim=1)]
         return winners
 
     def _uniform_crossover(
         self, p1: torch.Tensor, m1: torch.Tensor, p2: torch.Tensor, m2: torch.Tensor
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """
-        Docstring for _uniform_crossover
-
-        :param p1: first parent
-        :type p1: torch.Tensor
-        :param m1: first parent's mask
-        :type m1: torch.Tensor
-        :param p2: second parent
-        :type p2: torch.Tensor
-        :param m2: second parent's mask
-        :type m2: torch.Tensor
-        :return: created child with mask
-        :rtype: Tuple[Tensor, Tensor]
-        """
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         if torch.rand(()) > self.cfg.crossover_p:
             return p1.clone(), m1.clone()
 
-        sw = torch.rand_like(p1) < 0.5
-        child_p = torch.where(sw, p1, p2)
-        child_m = torch.where(sw, m1, m2)
+        from_first = torch.rand_like(p1) < 0.5
+        child_p = torch.where(from_first, p1, p2)
+        child_m = torch.where(from_first, m1, m2)
         return child_p, child_m
 
-    def _ensure_block_nonempty(
-        self, a_row: torch.Tensor, m_row: torch.Tensor
-    ) -> torch.Tensor:
-        """
-        Ensures that every block in exponent tensor have at least one exponent
-
-        :param a_row: genome
-        :type a_row: torch.Tensor
-        :param m_row: mask
-        :type m_row: torch.Tensor
-        :return: corrected mask tensor
-        :rtype: Tensor
-        """
+    def _ensure_block_nonempty(self, a_row: torch.Tensor, m_row: torch.Tensor) -> torch.Tensor:
         off = 0
         m = m_row.clone()
-        for n in BLOCKS:
+        for n in self.cfg.blocks or BLOCKS:
             mb = m[off : off + n]
             if mb.sum() < 0.5:
                 ab = a_row[off : off + n]
@@ -668,19 +478,7 @@ class GA:
             off += n
         return m
 
-    def _mutate(
-        self, x: torch.Tensor, m: torch.Tensor
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """
-        Mutation function. Mutates given genome (with cfg.mutation_p prob) and mask (with mask_flip_p prob for each element in mask)
-
-        :param x: tensor of exponents
-        :type x: torch.Tensor
-        :param m: mask tensor
-        :type m: torch.Tensor
-        :return: tuple fo mutated genome and mask
-        :rtype: Tuple[Tensor, Tensor]
-        """
+    def _mutate(self, x: torch.Tensor, m: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         B, _ = x.shape
         if self.cfg.mutation_p > 0:
             do_mut = (torch.rand(B, 1, device=x.device) < self.cfg.mutation_p).float()
@@ -689,7 +487,6 @@ class GA:
         m = (m > 0.5).float()
         if self.cfg.mask_flip_p > 0:
             flip = (torch.rand_like(m) < self.cfg.mask_flip_p).float()
-            m = (m > 0.5).float()
             m = torch.abs(m - flip)  # xor
 
         for i in range(B):
@@ -697,13 +494,30 @@ class GA:
 
         return x, m
 
-    def run(self, seed_alphas: List[float]):
-        """
-        Runs the genetic algorithm
+    def _breed(self, pop, pop_mask, fit):
+        elite_idx = torch.argsort(fit)[: self.n_elite]
+        lg(f"Choosen elites: {elite_idx}", self.cfg.log_level)
+        elite = pop[elite_idx].detach()
+        elite_mask = pop_mask[elite_idx].detach()
+        lg("Cross and mutating...", self.cfg.log_level)
+        if self.n_offspring == 0:
+            return elite, elite_mask
 
-        :param seed_alphas: Template for initial population
-        :type seed_alphas: List[float]
-        """
+        indices = self._tournament_select(fit, self.n_offspring * 2)
+        parents, masks = pop[indices], pop_mask[indices]
+        children, child_masks = [elite], [elite_mask]
+        # Draw crossover and mutation noise per pair to preserve the RNG sequence.
+        for i in range(0, len(indices), 2):
+            child, mask = self._uniform_crossover(
+                parents[i], masks[i], parents[i + 1], masks[i + 1]
+            )
+            child, mask = self._mutate(child.unsqueeze(0), mask.unsqueeze(0))
+            children.append(child)
+            child_masks.append(mask)
+        return torch.cat(children), torch.cat(child_masks)
+
+    def run(self, seed_alphas: list[float]):
+        """Evolve the population and return the best genome, mask, fitness, energy and case path."""
 
         lg("Initializing population...", self.cfg.log_level)
         pop, pop_mask = make_initial_population_from_seed(
@@ -711,20 +525,15 @@ class GA:
             self.cfg.population_size,
             device=self.device,
             include_orginal=self.cfg.include_orginal_seed,
+            blocks=self.cfg.blocks or BLOCKS,
         )
 
         lg("Initializing policy model...", self.cfg.log_level)
 
-        best_genome = pop[0].clone()
-        best_mask = pop_mask[0].clone()
-        best_energy = float("inf")
-        best_fit = float("inf")
-
+        archive = {}
         best_err_seen = float("inf")
         best_mask_len_seen = float("inf")
         patience_counter = 0
-
-        best_targ = (None, None)
 
         curr_lambda = self.cfg.start_lambda
         self._current_lambda = curr_lambda
@@ -732,14 +541,12 @@ class GA:
 
         if self.cfg.ground_truth is None:
             self.cfg.ground_truth = main_with_return(
-                Path(f"{self.cfg.work_root}/reference/reference_case_0000/run.out")
+                Path(self.cfg.cmocorr_reference_dir) / "reference_case_0000/run.out"
             )
             lg(f"Ground truth:{self.cfg.ground_truth}", self.cfg.log_level)
 
         if self.cfg.error_ground_truth is None:
-            self.cfg.error_ground_truth = (
-                self.cfg.ground_truth + self.cfg.ground_truth * 0.1
-            )
+            self.cfg.error_ground_truth = self.cfg.ground_truth + self.cfg.ground_truth * 0.1
             lg(f"Error ground truth:{self.cfg.error_ground_truth}", self.cfg.log_level)
 
         lg("Starting GA...", self.cfg.log_level)
@@ -758,79 +565,41 @@ class GA:
             lg("Starting calculationg fitness...", self.cfg.log_level)
             fit = self.fitness(pop, pop_mask, "pop")
             lg("Fitness calculated...", self.cfg.log_level)
-            raw_energy_pop = self._last_raw_energies.clone()
-            sanitized_pop = self._last_sanitized_population.clone()
-            sanitized_mask = self._last_sanitized_masks.clone()
-            fit_wmask = fit
+            raw_energy_pop = self._last_raw_energies
+            sanitized_pop = self._last_sanitized_population
+            sanitized_mask = self._last_sanitized_masks
 
             lg(
                 f"=======================\nFitness\n=======================\n{fit}\n=======================\n",
                 self.cfg.log_level,
             )
             with open(population_handle, "a") as file:
-                w = csv.writer(file)
-                for p, msk, f, fwm in zip(
-                    sanitized_pop.detach().cpu().tolist(),
-                    sanitized_mask.detach().cpu().tolist(),
-                    fit.detach().cpu().tolist(),
-                    fit_wmask.detach().cpu().tolist(),
+                writer = csv.writer(file)
+                for genome, mask, score in zip(
+                    sanitized_pop.cpu(), sanitized_mask.cpu(), fit.tolist()
                 ):
-                    w.writerow(
-                        [
-                            torch.exp(torch.tensor(p, dtype=torch.float64)).tolist(),
-                            msk,
-                            f,
-                            fwm,
-                        ]
+                    # Keep both fitness columns for existing population CSV readers.
+                    writer.writerow(
+                        [torch.exp(genome.double()).tolist(), mask.tolist(), score, score]
                     )
 
-            minfit, argmin = torch.min(fit_wmask, dim=0)
+            winner = update_best(
+                archive,
+                self._last_base_losses,
+                raw_energy_pop,
+                sanitized_pop,
+                sanitized_mask,
+                gen,
+                curr_lambda,
+                self.cfg.error_ground_truth,
+            )
+            if winner is None:
+                raise RuntimeError("No valid population candidate for the current mask weight")
+            best_fit, best = winner
+            best_energy, best_genome = best.energy, best.genome
+            best_mask, best_targ = best.mask, best.target
 
-            lg(f"Minfit: {minfit}, Argmin: {argmin}", self.cfg.log_level)
-
-            min_energy = float(raw_energy_pop[argmin])
-
-            if minfit < best_fit:
-                best_fit = float(minfit)
-                best_energy = min_energy
-                best_genome = sanitized_pop[argmin].detach().clone()
-                best_mask = sanitized_mask[argmin].detach().clone()
-                best_targ = (gen, argmin)
-
-            elite_idx = torch.argsort(fit_wmask)[: self.n_elite]
-
-            lg(f"Choosen elites: {elite_idx}", self.cfg.log_level)
-
-            elite = pop[elite_idx].detach().clone()
-            elite_mask = pop_mask[elite_idx].detach().clone()
-
-            lg("Cross and mutating...", self.cfg.log_level)
-
-            if self.n_offspring > 0:
-                w = self._tournament_select(fit_wmask, self.n_offspring * 2)
-                parents = pop[w]
-                parents_mask = pop_mask[w]
-                p1 = parents[0::2]
-                p2 = parents[1::2]
-                m1 = parents_mask[0::2]
-                m2 = parents_mask[1::2]
-                children, children_mask = [], []
-                for a, b, c, d in zip(p1, m1, p2, m2):
-                    child, child_mask = self._uniform_crossover(a, b, c, d)
-                    child, child_mask = self._mutate(
-                        child.unsqueeze(0), child_mask.unsqueeze(0)
-                    )
-                    children.append(child.squeeze(0))
-                    children_mask.append(child_mask.squeeze(0))
-                children = torch.stack(children, 0)
-                children_mask = torch.stack(children_mask, 0)
-
-            else:
-                children = pop.new_empty((0, pop.size(1)))
-                children_mask = pop_mask.new_empty((0, pop_mask.size(1)))
-
-            next_base = torch.cat([elite, children], dim=0)
-            next_base_mask = torch.cat([elite_mask, children_mask], dim=0)
+            next_base, next_base_mask = self._breed(pop, pop_mask, fit)
 
             lg("Sampling...", self.cfg.log_level)
             z, logp_z = self.policy.sample()
@@ -851,7 +620,6 @@ class GA:
             if self.cfg.mask_flip_p <= 0:
                 mask = torch.ones_like(mask)
             gen_energy = self.fitness(gen_part, mask, "gen")
-            _ = self._last_raw_energies.clone()
 
             lg(
                 f"=======================\nGen E\n=======================\n{gen_energy}\n=======================\n",
@@ -866,39 +634,48 @@ class GA:
                 self.baseline = r_mean
             else:
                 self.baseline = (
-                    self.baseline_beta * self.baseline
-                    + (1 - self.baseline_beta) * r_mean
+                    self.baseline_beta * self.baseline + (1 - self.baseline_beta) * r_mean
                 )
 
             adv = reward - self.baseline
             adv = (adv - adv.mean()) / (adv.std() + 1e-8)
             logp_total = logp_z + logp_g
             loss = -(adv.detach() * logp_total).mean()
-            entropy_g = (
-                (0.5 * (1.0 + math.log(2.0 * math.pi)) + g_log_std).sum(dim=1).mean()
-            )
+            entropy_g = (0.5 * (1.0 + math.log(2.0 * math.pi)) + g_log_std).sum(dim=1).mean()
             loss = loss - 1e-3 * entropy_g
 
             err = abs(best_energy - self.cfg.ground_truth)
             if self.err_ema is None:
                 self.err_ema = err
             else:
-                self.err_ema = (
-                    self.err_ema_beta * self.err_ema + (1 - self.err_ema_beta) * err
-                )
+                self.err_ema = self.err_ema_beta * self.err_ema + (1 - self.err_ema_beta) * err
 
-            curr_lambda = self.lambda_from_error(self.err_ema)
-
+            generator_rate = (gen_energy < (1e4 * 0.999)).float().mean().item()
+            population_rate = (fit < (1e4 * 0.999)).float().mean().item()
+            mean_length = pop_mask.sum(dim=1).mean().item()
+            best_length = best_mask.sum().item()
             lg(
-                f"gen {gen:04d} | loss(gen) {float(loss.detach()):.6f} | % of correct Generator Population {(gen_energy < (1e4 * 0.999)).float().mean().item():.3} | % of correct in whole population {(fit < (1e4 * 0.999)).float().mean().item():.3} | best(pop) fitness {best_fit:.6f} | average num. of exp {pop_mask.sum(dim=1).mean().item():.3} | num. of exp in best genome {best_mask.sum().item():.3} | energy of best genome {best_energy} | abs error of best genome {abs(err)} | current lambda {curr_lambda:.2e}\n",
+                f"gen {gen:04d} | "
+                f"loss(gen) {float(loss.detach()):.6f} | "
+                f"% of correct Generator Population {generator_rate:.3} | "
+                f"% of correct in whole population {population_rate:.3} | "
+                f"best(pop) fitness {best_fit:.6f} | "
+                f"average num. of exp {mean_length:.3} | "
+                f"num. of exp in best genome {best_length:.3} | "
+                f"energy of best genome {best_energy} | "
+                f"abs error of best genome {abs(err)} | "
+                f"current lambda {curr_lambda:.2e}\n",
                 self.cfg.log_level,
             )
 
             with open(handle, "a") as f:
                 f.write(
-                    f"{gen},{loss},{(gen_energy < (1e4 * 0.999)).float().mean().item():.3},{(fit < (1e4 * 0.999)).float().mean().item():.3},{best_fit},{fit.mean().item():.3},{pop_mask.sum(dim=1).mean().item():.3},{best_mask.sum().item():.3},{best_energy},{abs(err)},{curr_lambda:.2e}, {self.current_sigma}\n"
+                    f"{gen},{loss},{generator_rate:.3},{population_rate:.3},"
+                    f"{best_fit},{fit.mean().item():.3},{mean_length:.3},{best_length:.3},"
+                    f"{best_energy},{abs(err)},{curr_lambda:.2e}, {self.current_sigma}\n"
                 )
 
+            curr_lambda = self.lambda_from_error(self.err_ema)
             self.opt.zero_grad()
             self.opt_g.zero_grad()
             loss.backward()
@@ -909,9 +686,9 @@ class GA:
             pop_mask = torch.cat([next_base_mask, mask], dim=0)
 
             self._update_mutation_sigma(gen)
-            if err < best_err_seen - 1e-8 or sum(best_mask) < best_mask_len_seen:
+            if err < best_err_seen - 1e-8 or best_length < best_mask_len_seen:
                 best_err_seen = err
-                best_mask_len_seen = sum(best_mask)
+                best_mask_len_seen = best_length
                 patience_counter = 0
             else:
                 patience_counter += 1
@@ -937,11 +714,11 @@ class GA:
                 )
                 break
 
-            _, _, free = shutil.disk_usage("/")
+            _, _, free = shutil.disk_usage(self.cfg.work_root)
 
-            clear_molcas_work(gen)
-            if free <= 150 * 1024**3:
-                raise RuntimeError("No empty space left on device")
+            clear_molcas_work(gen, self.cfg.work_root)
+            if free <= self.cfg.min_free_gib * 1024**3:
+                raise RuntimeError("Workspace free space below configured limit")
 
         torch.save(
             {
@@ -953,8 +730,6 @@ class GA:
             self.cfg.model_save_path,
         )
 
-        out_path = Path(
-            f"{self.cfg.work_root}/gen_{best_targ[0]:04d}/pop_case_{best_targ[1]:04d}"
-        )
+        out_path = Path(f"{self.cfg.work_root}/gen_{best_targ[0]:04d}/pop_case_{best_targ[1]:04d}")
 
         return best_genome, best_mask, best_fit, best_energy, out_path

@@ -1,51 +1,44 @@
+import json
+import os
+import shutil
+import subprocess
 from pathlib import Path
 
-from typing import Optional, Tuple, Union
-import subprocess
-import shutil
-import os
-import json
-
 from src.util import lg
+
+
+def _molcas_env(workdir: Path, molcas_root: str) -> dict[str, str]:
+    env = os.environ.copy()
+    if molcas_root:
+        env["MOLCAS"] = str(Path(molcas_root).resolve())
+    else:
+        env.pop("MOLCAS", None)
+    # Parallelism is across cases. Each case owns a single MOLCAS work directory.
+    env.update(
+        WorkDir=str(workdir),
+        MOLCAS_WORKDIR=str(workdir),
+        MOLCAS_NEW_WORKDIR="YES",
+        MOLCAS_OUTPUT="WORKDIR",
+        MOLCAS_PROJECT="NAME",
+        MOLCAS_NPROCS="1",
+    )
+    return env
+
 
 def run_cmocorr(
     wd: Path,
     molcas_cmd: str,
     molcas_root: str,
     python_bin: str,
-    ref_orb: Union[str, Path],
-    chk_orb: Union[str, Path],
+    ref_orb: str | Path,
+    chk_orb: str | Path,
     t1: float,
     t2: float,
     fail_penalty: float,
-) -> Tuple[float, Optional[Path], Optional[str]]:
-    """
-    Runs CMOCORR calculations
-
-    :param wd: absolute path for working directory
-    :type wd: Path
-    :param molcas_cmd: command for running molcas
-    :type molcas_cmd: str
-    :param molcas_root: molcas root directory path
-    :type molcas_root: str
-    :param python_bin: pyhton binary path 
-    :type python_bin: str
-    :param ref_orb: reference orbital file path
-    :type ref_orb: str|Path
-    :param chk_orb: check orbital file path
-    :type chk_orb: str|Path
-    :param t1: lower threshold
-    :type t1: float
-    :param t2: higher threshold
-    :type t2: float
-    :param fail_penalty: value of penalty for fail
-    :type fail_penalty: float
-    :return: tuple of loss value, log file path, error info
-    :rtype: Tuple[float, Path|None, str|None]:
-    """
+) -> tuple[float, Path | None, str | None]:
 
     wd = Path(wd).resolve()
-    cmowd = (wd / "molcas_work").resolve()  # / "cmocorr").resolve() # TODO
+    cmowd = (wd / "molcas_work").resolve()
     cmowd.mkdir(parents=True, exist_ok=True)
 
     ref_orb = Path(ref_orb).resolve()
@@ -76,25 +69,7 @@ def run_cmocorr(
         encoding="utf-8",
     )
 
-    env = os.environ.copy()
-    for k in [
-        "MOLCAS",
-        "WorkDir",
-        "MOLCAS_WORKDIR",
-        "MOLCAS_NEW_WORKDIR",
-        "MOLCAS_OUTPUT",
-        "MOLCAS_PROJECT",
-        "MOLCAS_NPROCS",
-    ]:
-        env.pop(k, None)
-
-    env["MOLCAS"] = str(Path(molcas_root).resolve())
-    env["WorkDir"] = str(cmowd)
-    env["MOLCAS_WORKDIR"] = str(cmowd)
-    env["MOLCAS_NEW_WORKDIR"] = "YES"
-    env["MOLCAS_OUTPUT"] = "WORKDIR"
-    env["MOLCAS_PROJECT"] = "NAME"
-    env["MOLCAS_NPROCS"] = "1"
+    env = _molcas_env(cmowd, molcas_root)
 
     assert (cmowd / "CMOREF").exists(), f"Missing {cmowd / 'CMOREF'}"
     assert (cmowd / "CMOCHK").exists(), f"Missing {cmowd / 'CMOCHK'}"
@@ -144,15 +119,8 @@ def run_cmocorr(
     except Exception as e:
         return fail_penalty, log, f"parse_cmocorr json decode failed: {e!r}"
 
-def copy_runfile_as_cmocorr(cmowd: Union[str, Path]) -> Path:
-    """
-    Copies an existing RunFile into cmowd as 'cmocorr.RunFile'
 
-    :param cmowd: CMOCORR working directory
-    :type cmowd: str|Path
-    :return: copied file path
-    :rtype: Path
-    """
+def copy_runfile_as_cmocorr(cmowd: str | Path) -> Path:
     cmowd = Path(cmowd).resolve()
     cmowd.mkdir(parents=True, exist_ok=True)
 

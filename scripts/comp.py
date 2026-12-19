@@ -1,30 +1,26 @@
-import torch
-from pathlib import Path
-import csv
 import ast
+import csv
+from pathlib import Path
+
+import torch
 from matplotlib import pyplot as plt
 
-
-"""
-Compares orginal basis set with best in population
-"""
 
 def load_populations_csv(path, device="cpu"):
     path = Path(path)
     out = []
     with path.open("r", encoding="utf-8", newline="") as f:
-        r = csv.reader(f)
-        for row in r:
+        for row in csv.reader(f):
             if not row:
                 continue
 
             alphas = ast.literal_eval(row[0])
-            mask   = ast.literal_eval(row[1])
+            mask = ast.literal_eval(row[1])
             fit = float(row[2])
             fit_wmask = float(row[3])
 
             a = torch.tensor(alphas, dtype=torch.float32, device=device)
-            m = torch.tensor(mask,   dtype=torch.float32, device=device)
+            m = torch.tensor(mask, dtype=torch.float32, device=device)
 
             genome = a.clamp_min(1e-12)
             mask_t = (m > 0.5).float()
@@ -34,14 +30,16 @@ def load_populations_csv(path, device="cpu"):
 
 
 def plot_weights_mask_scatter(
-    gen1: torch.Tensor, m1: torch.Tensor,
-    gen2: torch.Tensor, m2: torch.Tensor,
-    title: str = "Weights (Y) + mask activity"
+    gen1: torch.Tensor,
+    m1: torch.Tensor,
+    gen2: torch.Tensor,
+    m2: torch.Tensor,
+    title: str = "Weights (Y) + mask activity",
 ):
     gen1 = gen1.detach().cpu().reshape(-1)
     gen2 = gen2.detach().cpu().reshape(-1)
-    m1b = (m1.detach().cpu().reshape(-1) > 0.5)
-    m2b = (m2.detach().cpu().reshape(-1) > 0.5)
+    m1b = m1.detach().cpu().reshape(-1) > 0.5
+    m2b = m2.detach().cpu().reshape(-1) > 0.5
 
     if gen1.numel() != gen2.numel() or gen1.numel() != m1b.numel() or gen2.numel() != m2b.numel():
         raise ValueError("Rozmiary genów/masek muszą się zgadzać.")
@@ -55,19 +53,18 @@ def plot_weights_mask_scatter(
     x1 = x
     x2 = x
 
-    idx1_on  = torch.where(m1b)[0]
+    idx1_on = torch.where(m1b)[0]
     idx1_off = torch.where(~m1b)[0]
-    idx2_on  = torch.where(m2b)[0]
+    idx2_on = torch.where(m2b)[0]
     idx2_off = torch.where(~m2b)[0]
 
     fig, ax = plt.subplots(figsize=(14, 5), constrained_layout=True)
 
-    ax.scatter(x1[idx1_on],  y1[idx1_on],  marker="o", label="genome1 active",   color="green")
+    ax.scatter(x1[idx1_on], y1[idx1_on], marker="o", label="genome1 active", color="green")
     ax.scatter(x1[idx1_off], y1[idx1_off], marker="o", label="genome1 inactive", color="red")
 
-    ax.scatter(x2[idx2_on],  y2[idx2_on],  marker="x", label="genome2 active",   color="blue")
+    ax.scatter(x2[idx2_on], y2[idx2_on], marker="x", label="genome2 active", color="blue")
     ax.scatter(x2[idx2_off], y2[idx2_off], marker="x", label="genome2 inactive", color="orange")
-
 
     for i in range(n):
         ax.plot(
@@ -80,7 +77,6 @@ def plot_weights_mask_scatter(
 
     for i in range(n):
         dy = abs(float(y2[i] - y1[i]))
-
 
         if abs(y1[i]) < 1e-12:
             rel_pct = float("nan")
@@ -105,7 +101,7 @@ def plot_weights_mask_scatter(
             clip_on=False,
         )
 
-    diff = (m1b ^ m2b)
+    diff = m1b ^ m2b
     diff_idx = torch.where(diff)[0]
     for i in diff_idx.tolist():
         ax.axvline(x=float(i), linewidth=0.6, alpha=0.2)
@@ -127,6 +123,6 @@ rows = load_populations_csv("tmp.txt", device="cpu")
 (gen1, m1, fit1, fitw1) = rows[0]
 (gen2, m2, fit2, fitw2) = rows[1]
 
-print(gen1[0]/gen2[0])
+print(gen1[0] / gen2[0])
 
 plot_weights_mask_scatter(gen1, m1, gen2, m2)

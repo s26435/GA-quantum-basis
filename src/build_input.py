@@ -3,310 +3,208 @@ import argparse
 import json
 import math
 import re
+from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Tuple
 
 # Regex objects for searching headers and exponent place in INPUT template
 RE_NPRIM_NCONTR = re.compile(r"^(\s*)(\d+)\s+(\d+)\s*$")
-RE_NEW = re.compile(r"^\s*NEW(\d+)\s*$")
+RE_NEW = re.compile(r"^\s*NEW(\d+)\s*$", re.I)
 
 
-def load_params(path: Path) -> Tuple[List[float], Optional[List[bool]]]:
-    """
-    Loads json with exponents and mask
-
-    :param path: path to json file
-    :type path: pathlib.Path
-
-    :return: to fields tuple: (list of exponents, mask as a list)
-    :rtype: Tuple[List[float], Optional[List[bool]]]
-    """
-    s = path.read_text(encoding="utf-8", errors="ignore").strip()
-    if not s:
-        raise ValueError(f"Pusty plik: {path}")
-
-    if s[0] in "[{":
-        obj = json.loads(s)
-        if isinstance(obj, list):
-            return [float(x) for x in obj], None
-        if isinstance(obj, dict):
-            alphas = None
-            for k in ("alphas", "alpha"):
-                if k in obj:
-                    alphas = [float(x) for x in obj[k]]
-                    break
-            if alphas is None:
-                raise ValueError(
-                    "JSON dict musi zawierać klucz 'alphas' (albo 'alpha')."
-                )
-
-            mask = None
-            if "mask" in obj and obj["mask"] is not None:
-                mask = [bool(x) for x in obj["mask"]]
-            return alphas, mask
-
-        raise ValueError("JSON musi być listą albo dictem {alphas:..., mask:...}.")
-
-    return [float(x) for x in s.split()], None
+def number(value):
+    if isinstance(value, bool):
+        raise ValueError("Boolean exponent or coefficient")
+    result = float(str(value).replace("D", "E").replace("d", "e"))
+    if not math.isfinite(result):
+        raise ValueError(f"Non-finite number: {value}")
+    return result
 
 
-def next_nonempty_idx(lines: List[str], i: int) -> int:
-    """
-    Returns idx of first non empty line from the list form i-th position
-
-    :param lines: target list of string
-    :type lines: list of string
-    :param i: starting idx
-    :type i: int
-    :return: idx of first non empty string in lines
-    :rtype: int
-    """
-    j = i
-    while j < len(lines) and lines[j].strip() == "":
-        j += 1
-    return j
-
-
-def parse_matrix(
-    lines: List[str], start: int, nrows: int
-) -> Optional[List[List[float]]]:
-    """
-    Loads contraction matrix from lines. Returns None if parsing matrix failed.
-
-    :param lines: target lines
-    :type lines: List[str]
-    :param start: idx of line that matrix starts
-    :type start: int
-    :param nrows: num of rows of matrix
-    :type nrows: int
-    :return: loaded matrix
-    :rtype: Optional[List[List[float]]]
-    """
-    if start + nrows > len(lines):
-        return None
-    mat: List[List[float]] = []
-    for r in range(nrows):
-        row_s = lines[start + r].strip()
-        if not row_s:
-            return None
-        toks = row_s.split()
-        try:
-            mat.append([float(t) for t in toks])
-        except Exception:
-            return None
-    return mat
+def load_params(path: Path):
+    text = path.read_text(encoding="utf-8").strip()
+    if not text:
+        raise ValueError(f"Empty file: {path}")
+    data = json.loads(text) if text[0] in "[{" else text.split()
+    mask = None
+    if isinstance(data, dict):
+        mask = data.get("mask")
+        data = data.get("alphas", data.get("alpha"))
+    if not isinstance(data, list) or not data:
+        raise ValueError("Expected a non-empty list of alphas")
+    if mask is not None:
+        if not isinstance(mask, list) or len(mask) != len(data):
+            raise ValueError("Mask length must match alphas")
+        if any(m not in (0, 1) for m in mask):
+            raise ValueError("Mask accepts only booleans or numeric 0/1")
+        mask = [bool(m) for m in mask]
+    return [number(x) for x in data], mask
 
 
-def format_row(vals: List[float]) -> str:
-    """
-    Formats given list of floats into one line with 16 digits of precision. Adds a new line at the end.
-
-    :param vals: list of floats
-    :type vals: List[float]
-    :return: formatted line
-    :rtype: str
-    """
-    return " ".join(f"{v:.16g}" for v in vals) + "\n"
+@dataclass
+class Block:
+    start: int
+    end: int
+    size: int
+    exponents: list[float] | None
+    matrix: list[list[float]]
 
 
-def submatrix_or_identity(
-    orig: Optional[List[List[float]]], idx: List[int]
-) -> List[List[float]]:
-    """
-    Gives subpatrix of orginal matrix by given idxs, if failed returns identity matrix of given size.
-
-    :param orig: template matrix
-    :type orig: Optional[List[List[float]]]
-    :param idx: list of included rows and columns
-    :type idx: List[int]
-    :return: submatrix of orginal matrix
-    :rtype: List[List[float]]
-
-    :example:
-    >>> orig = [
-    [11, 12, 13, 14, 15],
-    [21, 22, 23, 24, 25],
-    [31, 32, 33, 34, 35],
-    [41, 42, 43, 44, 45],
-    [51, 52, 53, 54, 55],
+def parse_basis(lines):
+    """Read one inline basis or a standalone sequence of shell blocks."""
+    inline = [
+        i
+        for i, line in enumerate(lines)
+        if not line.lstrip().startswith("*") and re.search(r"/\s*inline\b", line, re.I)
     ]
+    if len(inline) > 1:
+        raise ValueError("Multiple inline bases are ambiguous")
+    cursor = inline[0] + 1 if inline else 0
 
-    >>> idx = [0, 2, 4]
+    def skip():
+        nonlocal cursor
+        while cursor < len(lines) and (
+            not lines[cursor].strip() or lines[cursor].lstrip().startswith("*")
+        ):
+            cursor += 1
+
+    def take():
+        nonlocal cursor
+        skip()
+        if cursor == len(lines):
+            raise ValueError("Unexpected end of basis")
+        cursor += 1
+        return lines[cursor - 1].strip()
+
+    def numbers(count):
+        result = []
+        while len(result) < count:
+            row = take()
+            try:
+                result.extend(number(x) for x in row.split())
+            except ValueError as exc:
+                raise ValueError(f"Expected numeric data on line {cursor}: {row}") from exc
+        if len(result) != count:
+            raise ValueError(f"Too many values on line {cursor}, expected {count} in block")
+        return result
+
+    count = None
+    if inline:
+        header = take().split()
+        if len(header) != 2:
+            raise ValueError("Expected nuclear charge and maximum angular momentum")
+        number(header[0])
+        count = int(header[1]) + 1
+    else:
+        # Legacy fragments can have a preamble before the first NEW marker.
+        first = next((i for i, line in enumerate(lines) if RE_NEW.fullmatch(line)), None)
+        if first is not None:
+            cursor = first - 1
+            while cursor > 0 and not lines[cursor].strip():
+                cursor -= 1
+            if cursor < 0:
+                raise ValueError("Missing header before NEW")
+
+    blocks = []
+    while count is None or len(blocks) < count:
+        skip()
+        start = cursor
+        if count is None and (cursor == len(lines) or not RE_NPRIM_NCONTR.match(lines[cursor])):
+            break
+        match = RE_NPRIM_NCONTR.fullmatch(take())
+        if not match:
+            raise ValueError(f"Expected basis block header on line {cursor}")
+        n, k = map(int, match.groups()[1:])
+        if min(n, k) < 1 or k > n:
+            raise ValueError(f"Invalid basis dimensions {n} x {k} on line {cursor}")
+        skip()
+        marker = RE_NEW.fullmatch(lines[cursor]) if cursor < len(lines) else None
+        if marker:
+            if int(marker[1]) != len(blocks) + 1:
+                raise ValueError(f"Expected NEW{len(blocks) + 1} on line {cursor + 1}")
+            cursor += 1
+            exponents = None
+        else:
+            exponents = numbers(n)
+            if min(exponents) <= 0:
+                raise ValueError("Basis exponents must be positive")
+        coefficients = numbers(n * k)
+        matrix = [coefficients[i : i + k] for i in range(0, n * k, k)]
+        blocks.append(Block(start, cursor, n, exponents, matrix))
+
+    if not blocks:
+        raise ValueError("No inline basis blocks found")
+    if any(b.exponents is None for b in blocks) and any(b.exponents is not None for b in blocks):
+        raise ValueError("Do not mix NEW markers and inline exponents")
+    skip()
+    if cursor < len(lines) and re.match(r"^\s*[+.-]?\d", lines[cursor]):
+        raise ValueError(f"Unexpected numeric data after basis on line {cursor + 1}")
+    if any(RE_NEW.fullmatch(line) for line in lines[cursor:]):
+        raise ValueError("Unexpected NEW marker after basis")
+    return blocks
 
 
-    >>> submatrix_or_identity(orig, idx)
-    [[11, 13, 15],[31, 33, 35],[51, 53, 55]]
-    """
+def resolve_seed(blocks, supplied=None):
+    if supplied is None:
+        if any(b.exponents is None for b in blocks):
+            raise ValueError("NEW placeholders require an explicit --seed file")
+        supplied = [x for b in blocks for x in b.exponents]
+    if len(supplied) != sum(b.size for b in blocks):
+        raise ValueError("Seed length does not match the basis")
+    if any(not math.isfinite(x) or x <= 0 for x in supplied):
+        raise ValueError("Seed exponents must be finite and positive")
+    return supplied
 
-    k = len(idx)
+
+def format_row(values):
+    return " ".join(str(float(x)) for x in values) + "\n"
+
+
+def submatrix_or_identity(orig, idx):
     if orig is None:
-        return [[1.0 if i == j else 0.0 for j in range(k)] for i in range(k)]
-
-    if len(orig) == 0 or any(len(r) < max(idx) + 1 for r in orig):
-        return [[1.0 if i == j else 0.0 for j in range(k)] for i in range(k)]
-
-    sub: List[List[float]] = []
-    for r in idx:
-        sub.append([orig[r][c] for c in idx])
-    return sub
+        return [[float(i == j) for j in idx] for i in idx]
+    return [[orig[i][j] for j in idx] for i in idx]
 
 
-def build_block(
-    chunk_a: List[float],
-    chunk_m: List[bool],
-    indent: str,
-    orig_matrix: Optional[List[List[float]]],
-    min_alpha: float,
-) -> Tuple[List[str], int]:
-    """
-    Builds a new part of input file - based on exponents and mask builds. Build contraction matrix
-    and writes exponents above matrix. Creates header of orbital.
-
-    :param chunk_a: list of exponent values for given orbitals
-    :type chunk_a: List[float]
-    :param chunk_m: mask for `chunk_a` list of exponents
-    :type chunk_m: List[bool]
-    :param indent: Indentation prefix for the header line
-    :type indent: str
-    :param orig_matrix: template matrix
-    :type orig_matrix: Optional[List[List[float]]]
-    :param min_alpha: minimum alowed value of exponent
-    :type min_alpha: float
-    :return: A tuple containing the formatted output lines and the number
-    of active exponents.
-    :rtype: Tuple[List[str], int]
-    :raises ValueError: if mask and exponent have different length
-    """
-    nprim = len(chunk_a)
-    if len(chunk_m) != nprim:
-        raise ValueError(f"len(mask_chunk)={len(chunk_m)} != len(alpha_chunk)={nprim}")
-
-    active = [i for i, m in enumerate(chunk_m) if bool(m)]
-
-    if len(active) == 0:
-        best_i = max(
-            range(nprim),
-            key=lambda i: chunk_a[i] if math.isfinite(chunk_a[i]) else -1e300,
+def inject(template_lines, alphas, mask, use_mask, min_alpha, expected_blocks=None):
+    blocks = parse_basis(template_lines)
+    sizes = [b.size for b in blocks]
+    if expected_blocks is not None and sizes != list(expected_blocks):
+        raise ValueError(f"Basis blocks {sizes} differ from configured {expected_blocks}")
+    if len(alphas) != sum(sizes):
+        raise ValueError(f"Expected {sum(sizes)} exponents, got {len(alphas)}")
+    if use_mask and (
+        mask is None or len(mask) != len(alphas) or any(x not in (0, 1) for x in mask)
+    ):
+        raise ValueError("Invalid mask")
+    if not math.isfinite(min_alpha) or min_alpha <= 0:
+        raise ValueError("Invalid minimum exponent")
+    out = []
+    last = offset = 0
+    for block in blocks:
+        n = block.size
+        active = [i for i in range(n) if not use_mask or mask[offset + i]]
+        if not active:
+            active = [max(range(n), key=lambda i: alphas[offset + i])]
+        values = [max(number(alphas[offset + i]), min_alpha) for i in active]
+        matrix = block.matrix
+        # A contracted column may depend on several primitives. Remove only
+        # columns that become identically zero after selecting primitive rows.
+        columns = [j for j in range(len(matrix[0])) if any(matrix[i][j] for i in active)]
+        if not columns or len(columns) > len(active):
+            raise ValueError("Mask leaves an invalid contraction matrix")
+        out.extend(template_lines[last : block.start])
+        out.extend(
+            line
+            for line in template_lines[block.start + 1 : block.end]
+            if not line.strip() or line.lstrip().startswith("*")
         )
-        active = [best_i]
-
-    active_alphas: List[float] = []
-    for i in active:
-        v = float(chunk_a[i])
-        if not math.isfinite(v):
-            v = min_alpha
-        if v < min_alpha:
-            v = min_alpha
-        active_alphas.append(v)
-
-    k = len(active_alphas)
-
-    out: List[str] = [f"{indent}{k:5d} {k:5d}\n"]
-
-    out.append(format_row(active_alphas))
-
-    mat = submatrix_or_identity(orig_matrix, active)
-    out.extend(format_row(row) for row in mat)
-
-    return out, k
-
-
-def inject(
-    template_lines: List[str],
-    alphas: List[float],
-    mask: Optional[List[bool]],
-    use_mask: bool,
-    min_alpha: float,
-) -> List[str]:
-    """
-    Injects exponents values int template and creates valid INPUT file for molcas calculations
-
-    :param template_lines: INPUT template as list of lines
-    :type template_lines: List[str]
-    :param alphas: list of exponents values
-    :type alphas: List[float]
-    :param mask: optional mask for exponents
-    :type mask: Optional[List[bool]]
-    :param use_mask: whether the mask should be used
-    :type use_mask: bool
-    :param min_alpha: minimum alowed value of exponent (molcas don't like 0s)
-    :type min_alpha: float
-    :return: valid input for molcas file as a list of lines
-    :rtype: List[str]
-    :raises ValueError: if number of exponent is not valid for template file
-    :raises ValueError: if `use_mask` is set true, but json have no mask
-    :raises ValueError: if number used mask is not equal to the number of provided exponents
-    """
-    block_nprims: List[int] = []
-    for i, line in enumerate(template_lines):
-        m = RE_NPRIM_NCONTR.match(line)
-        if not m:
-            continue
-        j = next_nonempty_idx(template_lines, i + 1)
-        if j < len(template_lines) and RE_NEW.match(template_lines[j]):
-            block_nprims.append(int(m.group(2)))
-
-    need = sum(block_nprims)
-    if len(alphas) != need:
-        raise ValueError(
-            f"Template needs {need} alpha (suma of nprim), but got {len(alphas)}."
-        )
-
-    if use_mask:
-        if mask is None:
-            raise ValueError("use_mask=True, but JSON file have no 'mask'.")
-        if len(mask) != len(alphas):
-            raise ValueError(
-                f"Mask needs have lenght {len(alphas)}, but have {len(mask)}."
-            )
-
-    out: List[str] = []
-    a_ptr = 0
-    i = 0
-
-    while i < len(template_lines):
-        m = RE_NPRIM_NCONTR.match(template_lines[i])
-        if not m:
-            out.append(template_lines[i])
-            i += 1
-            continue
-
-        indent = m.group(1)
-        nprim = int(m.group(2))
-        ncontr = int(m.group(3))
-
-        j = next_nonempty_idx(template_lines, i + 1)
-        mnew = RE_NEW.match(template_lines[j]) if j < len(template_lines) else None
-        if not mnew:
-            out.append(template_lines[i])
-            i += 1
-            continue
-
-        orig_mat = parse_matrix(template_lines, j + 1, ncontr)
-
-        chunk_a = alphas[a_ptr : a_ptr + nprim]
-        chunk_m = (
-            mask[a_ptr : a_ptr + nprim]
-            if (use_mask and mask is not None)
-            else [True] * nprim
-        )
-
-        block_out, _k = build_block(
-            chunk_a, chunk_m, indent, orig_mat, min_alpha=min_alpha
-        )
-
-        out.extend(block_out[:1])
-        out.extend(template_lines[i + 1 : j])
-        out.extend(block_out[1:])
-
-        i = j + 1 + ncontr
-        a_ptr += nprim
-
-    if a_ptr != len(alphas):
-        raise ValueError(
-            f"Used {a_ptr} alpha, but {len(alphas)} are given. Maybe something wrong with template?"
-        )
-
+        indent = RE_NPRIM_NCONTR.match(template_lines[block.start])[1]
+        out.append(f"{indent}{len(active):5d} {len(columns):5d}\n")
+        out.append(format_row(values))
+        out.extend(format_row(matrix[i][j] for j in columns) for i in active)
+        last = block.end
+        offset += n
+    out.extend(template_lines[last:])
     return out
 
 
@@ -333,7 +231,7 @@ def main() -> int:
     args = ap.parse_args()
 
     alphas, mask = load_params(args.params_file)
-    tmpl_lines = args.template.read_text(encoding="utf-8", errors="ignore").splitlines(
+    tmpl_lines = args.template.read_text(encoding="utf-8", errors="strict").splitlines(
         keepends=True
     )
 

@@ -37,3 +37,4 @@ triton
 typing-extensions
 tzdata
 zipp
+mpi4py>=3.1

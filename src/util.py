@@ -1,28 +1,18 @@
-from datetime import datetime
-from typing import Union, Tuple, List
-from .globals import log_handle, BLOCKS
-
 import ast
 import csv
 import math
+import random
+import shutil
+from datetime import datetime
 from pathlib import Path
-from typing import Optional
 
 import torch
 from matplotlib import pyplot as plt
 
-import random
-import shutil
+from .globals import BLOCKS, log_handle
+
 
 def lg(text: str, log_level: int = 1):
-    """
-    Logs *text* into stdout and into out.log file.
-
-    :param text: Text to log
-    :type text: str
-    :param log_level: Level of logging
-    :type log_level: int
-    """
     msg = "[" + str(datetime.now()) + "] " + text
     if log_level > 0:
         print(msg)
@@ -47,77 +37,40 @@ def clear_molcas_work(gen_idx: int, work_root: str | Path = "workspace"):
         shutil.rmtree(molcas_work)
 
 
-def random_variation_ordered(seq: List[float]) -> List[float]:
-    """
-    Generates ordered ranomized variation of given seqence
-
-    :param seq: template sequence
-    :type seq: List[float]
-    :return: variation of sorted seq
-    :rtype: List[float]
-    """
-    seq = list(seq)
-    n = len(seq)
-    sorted_seq = sorted(seq, reverse=True)
-    new_sorted = [None] * n
-    orig_max = sorted_seq[0]
-    orig_second = sorted_seq[1] if n > 1 else orig_max
-    lo = orig_second
-    hi = orig_max * 1.1
-    if hi < lo:
-        hi = lo
-
-    new_sorted[0] = random.uniform(lo, hi)
-    for i in range(1, n):
-        higher = new_sorted[i - 1]
-        orig_val = sorted_seq[i]
-        if i == n - 1:
-            lo = orig_val * 0.9
-            hi = min(orig_val * 1.1, higher)
+def random_variation_ordered(seq: list[float]) -> list[float]:
+    values = sorted(seq, reverse=True)
+    lower = values[1] if len(values) > 1 else values[0]
+    upper = max(values[0] * 1.1, lower)
+    result = [random.uniform(lower, upper)]
+    for i, value in enumerate(values[1:], start=1):
+        if i == len(values) - 1:
+            lower = value * 0.9
+            upper = min(value * 1.1, result[-1])
         else:
-            orig_lower_neighbor = sorted_seq[i + 1]
-            lo = orig_lower_neighbor
-            hi = higher
-        if hi < lo:
-            hi = lo
-
-        new_sorted[i] = random.uniform(lo, hi)
-    return new_sorted
+            lower = values[i + 1]
+            upper = result[-1]
+        result.append(random.uniform(lower, max(upper, lower)))
+    return result
 
 
 def make_initial_population_from_seed(
-    seed_alphas: List[float], pop_size: int, device: Union[str, torch.device] = "cpu", include_orginal: bool = False
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """
-    Creates initial population for GA
+    seed_alphas: list[float],
+    pop_size: int,
+    device: str | torch.device = "cpu",
+    include_orginal: bool = False,
+    blocks=BLOCKS,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if len(seed_alphas) != sum(blocks):
+        raise ValueError("Seed length does not match configured blocks")
 
-    :param seed_alphas: Seed
-    :type seed_alphas: List[float]
-    :param pop_size: size of given and returned population
-    :type pop_size: int
-    :param device: device of target tensors
-    :type device: Union[str, torch.device]
-    :return: tuple of exponents and masks
-    :rtype: Tuple[Tensor, Tensor]
-    """
-    assert len(seed_alphas) == sum(BLOCKS), f"{len(seed_alphas)} is not {sum(BLOCKS)}"
-
-    pop = []
-    diff = 0
-    if include_orginal:
-        diff = 1
-        pop.append(seed_alphas)
-
-    off = 0
-    for _ in range(pop_size - diff):
-        indiv = []
-        off = 0
-        for b in BLOCKS:
-            block = seed_alphas[off : off + b]
-            new_block = random_variation_ordered(block)
-            indiv.extend(new_block)
-            off += b
-        pop.append(indiv)
+    pop = [seed_alphas] if include_orginal else []
+    for _ in range(pop_size - len(pop)):
+        individual = []
+        offset = 0
+        for size in blocks:
+            individual.extend(random_variation_ordered(seed_alphas[offset : offset + size]))
+            offset += size
+        pop.append(individual)
 
     alphas = torch.tensor(pop, dtype=torch.float32, device=device)
 
@@ -131,23 +84,8 @@ def sanitize_block_with_mask(
     lo: float,
     hi: float,
     min_ratio: float,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """
-    Makes sure that genome is valid and not extends given range
-
-    :param a_block: genome tensor
-    :type a_block: torch.Tensor
-    :param m_block: mask tensor
-    :type m_block: torch.Tensor
-    :param lo: low value of clamp
-    :type lo: float
-    :param hi: high value of clamp
-    :type hi: float
-    :param min_ratio: maximum diffrence between exponents
-    :type min_ratio: float
-    :return: tuple of sanitized genome and mask
-    :rtype: Tuple[Tensor, Tensor]
-    """
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pack active exponents in descending order and enforce the minimum ratio."""
 
     m = m_block > 0.5
 
@@ -182,24 +120,7 @@ def sanitize_blocks(
     lo: float = 1e-2,
     hi: float = 1e2,
     min_ratio: float = 1.2,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """
-    Sanitizes blocks - aranges exponents in order
-
-    :param a: Description
-    :type a: torch.Tensor
-    :param mask: Description
-    :type mask: torch.Tensor
-    :param blocks: Description
-    :param lo: low value of clamp
-    :type lo: float
-    :param hi: high value of clamp
-    :type hi: float
-    :param min_ratio: maximum diffrence between exponents
-    :type min_ratio: float
-    :return: tuple of sanitized genome and mask
-    :rtype: Tuple[Tensor, Tensor]
-    """
+) -> tuple[torch.Tensor, torch.Tensor]:
 
     assert a.numel() == mask.numel(), (
         f"a and mask must have same length: {a.numel()} vs {mask.numel()}"
@@ -211,9 +132,7 @@ def sanitize_blocks(
     for n in blocks:
         a_block = a[off : off + n]
         m_block = mask[off : off + n]
-        sa, sm = sanitize_block_with_mask(
-            a_block, m_block, lo=lo, hi=hi, min_ratio=min_ratio
-        )
+        sa, sm = sanitize_block_with_mask(a_block, m_block, lo=lo, hi=hi, min_ratio=min_ratio)
         parts_a.append(sa)
         parts_m.append(sm)
         off += n
@@ -221,7 +140,7 @@ def sanitize_blocks(
     return torch.cat(parts_a, dim=0), torch.cat(parts_m, dim=0)
 
 
-def load_populations_csv(path: Union[str, Path], device: str = "cpu"):
+def load_populations_csv(path: str | Path, device: str = "cpu"):
     path = Path(path)
     out = []
 
@@ -238,9 +157,7 @@ def load_populations_csv(path: Union[str, Path], device: str = "cpu"):
                 fit = float(row[2])
                 fit_wmask = float(row[3])
             except Exception as e:
-                raise ValueError(
-                    f"Could not parse row {row_idx} in {path}: {row}"
-                ) from e
+                raise ValueError(f"Could not parse row {row_idx} in {path}: {row}") from e
 
             a = torch.tensor(alphas, dtype=torch.float32, device=device)
             m = torch.tensor(mask, dtype=torch.float32, device=device)
@@ -281,21 +198,17 @@ def plot_weights_mask_scatter(
     gen2: torch.Tensor,
     m2: torch.Tensor,
     title: str = "Starting seed vs best population individual",
-    output_path: Union[str, Path] = "compare.png",
+    output_path: str | Path = "compare.png",
 ):
     output_path = Path(output_path)
 
     gen1 = gen1.detach().cpu().reshape(-1)
     gen2 = gen2.detach().cpu().reshape(-1)
 
-    m1b = (m1.detach().cpu().reshape(-1) > 0.5)
-    m2b = (m2.detach().cpu().reshape(-1) > 0.5)
+    m1b = m1.detach().cpu().reshape(-1) > 0.5
+    m2b = m2.detach().cpu().reshape(-1) > 0.5
 
-    if (
-        gen1.numel() != gen2.numel()
-        or gen1.numel() != m1b.numel()
-        or gen2.numel() != m2b.numel()
-    ):
+    if gen1.numel() != gen2.numel() or gen1.numel() != m1b.numel() or gen2.numel() != m2b.numel():
         raise ValueError(
             "Rozmiary genów/masek muszą się zgadzać. "
             f"Got: gen1={gen1.numel()}, gen2={gen2.numel()}, "
@@ -403,9 +316,9 @@ def plot_weights_mask_scatter(
 
 def compare_starting_seed_with_best_population(
     starting_seed,
-    populations_csv_path: Union[str, Path],
-    starting_mask: Optional[Union[list, torch.Tensor]] = None,
-    output_path: Union[str, Path] = "compare.png",
+    populations_csv_path: str | Path,
+    starting_mask: list | torch.Tensor | None = None,
+    output_path: str | Path = "compare.png",
     device: str = "cpu",
     use_fit_wmask: bool = True,
 ):

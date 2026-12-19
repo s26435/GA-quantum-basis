@@ -10,13 +10,10 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
-
 CASE_RE = re.compile(r"^(?P<case>pop|gen|reference)_case_(?P<idx>\d+)$")
 GEN_RE = re.compile(r"^gen_(?P<gen>\d+)$")
 
-FLOAT_RE = re.compile(
-    r"[-+]?(?:\d+\.\d*|\.\d+|\d+)(?:[EeDd][-+]?\d+)?"
-)
+FLOAT_RE = re.compile(r"[-+]?(?:\d+\.\d*|\.\d+|\d+)(?:[EeDd][-+]?\d+)?")
 
 MAIN_MOLCAS_DEBUG_MARKER = "[DEBUG] molcas_cmd="
 BUILD_FAILED_MARKER = "[build_input FAILED]"
@@ -27,7 +24,7 @@ WORKER_CRASH_MARKER = "[WORKER CRASH]"
 
 
 def read_text_safe(path: Path, max_bytes: int | None = None) -> str:
-    if not path.exists() or not path.is_file():
+    if not path.is_file():
         return ""
 
     try:
@@ -44,7 +41,7 @@ def read_text_safe(path: Path, max_bytes: int | None = None) -> str:
 
 
 def read_tail_safe(path: Path, tail_bytes: int = 256_000) -> str:
-    if not path.exists() or not path.is_file():
+    if not path.is_file():
         return ""
 
     try:
@@ -81,7 +78,7 @@ def parse_float_or_none(text: str) -> float | None:
 
 
 def parse_energy_txt(path: Path) -> float | None:
-    if not path.exists() or not path.is_file():
+    if not path.is_file():
         return None
 
     return parse_float_or_none(read_text_safe(path))
@@ -130,7 +127,7 @@ def iter_case_dirs(root: Path):
                 yield rp
             continue
 
-        # fallback, gdyby nazwa katalogu była niestandardowa
+        # Also recognize cases stored under custom directory names.
         if (p / "run.out").exists() and list(p.glob("params_*.json")):
             rp = p.resolve()
             if rp not in seen:
@@ -191,8 +188,7 @@ def classify_main_status(run_out: Path, energy_txt: Path) -> tuple[str, bool, fl
 
     has_main_debug_marker = MAIN_MOLCAS_DEBUG_MARKER in head
 
-    # Ten marker jest zapisywany przed odpaleniem:
-    # molcas INPUT
+    # This marker precedes the MOLCAS invocation.
     main_molcas_attempted = has_main_debug_marker and not build_failed
 
     if build_failed:
@@ -223,13 +219,7 @@ def classify_main_status(run_out: Path, energy_txt: Path) -> tuple[str, bool, fl
 
 
 def read_initial_reference_signatures(workdir: Path) -> set[str]:
-    """
-    Czyta referencje zapisane przez GA:
-        workspace/reference/reference_sig_<signature>.orb
-
-    Jeśli istnieją, to te sygnatury miały referencję CMOCORR
-    już na początku albo po wcześniejszym zapisie.
-    """
+    """Read saved reference signatures available before reconstruction."""
 
     refs: set[str] = set()
     ref_dir = workdir / "reference"
@@ -270,43 +260,25 @@ def build_case_row(case_dir: Path, root: Path) -> dict[str, Any]:
     has_orbital = input_rasorb.exists() and input_rasorb.is_file()
     has_status = input_status.exists() and input_status.is_file()
 
-    # Do rejestracji referencji potrzebne było:
-    # - valid == 1
-    # - energy finite
-    # - orbital_file is not None
-    #
-    # Po sprzątaniu traktujemy to jako:
-    # - energy.txt zawiera skończoną energię
-    # - INPUT.RasOrb istnieje
-    eligible_as_reference = (
-        main_status == "ok"
-        and energy is not None
-        and has_orbital
-        and bool(sig)
-    )
+    # After cleanup, infer registration from the saved energy and orbital file.
+    eligible_as_reference = main_status == "ok" and energy is not None and has_orbital and bool(sig)
 
     return {
         "path": str(case_dir),
         "generation": generation,
         "case_type": case_type,
         "case_idx": case_idx,
-
         "params_file": str(params_file) if params_file is not None else "",
         "mask_signature": sig,
         "mask_len": sum(mask) if mask is not None else "",
-
         "has_run_out": run_out.exists(),
         "has_energy_txt": energy_txt.exists(),
         "has_input_rasorb": has_orbital,
         "has_input_status": has_status,
-
         "main_molcas_attempted": main_molcas_attempted,
         "main_status": main_status,
         "energy": energy,
-
         "eligible_as_reference": eligible_as_reference,
-
-        # Uzupełniane później przez rekonstrukcję batchy.
         "cmocorr_reconstructed": False,
         "cmocorr_reason": "",
         "molcas_processes": int(main_molcas_attempted),
@@ -314,72 +286,28 @@ def build_case_row(case_dir: Path, root: Path) -> dict[str, Any]:
 
 
 def batch_sort_key(row: dict[str, Any]) -> tuple[int, int, int]:
-    """
-    Kolejność zgodna z GA.run():
-    1. reference
-    2. dla każdej generacji:
-       - pop fitness
-       - gen fitness
-
-    W samym batchu kolejność case_idx nie wpływa na CMOCORR,
-    bo ref_path jest ustalany przed wysłaniem batcha do ProcessPool.
-    """
-
+    """Process references first, then the population and generator in each generation."""
     gen = row["generation"]
-
-    if row["case_type"] == "reference":
-        gen_key = -1
-        batch_kind = 0
-    else:
-        gen_key = 10**12 if gen is None else int(gen)
-
-        if row["case_type"] == "pop":
-            batch_kind = 1
-        elif row["case_type"] == "gen":
-            batch_kind = 2
-        else:
-            batch_kind = 9
-
+    kind = row["case_type"]
     idx = row["case_idx"]
-    idx_key = 10**12 if idx is None else int(idx)
+    gen_key = 10**12 if gen is None or kind == "reference" else int(gen)
+    return (
+        -1 if kind == "reference" else gen_key,
+        {"reference": 0, "pop": 1, "gen": 2}.get(kind, 9),
+        10**12 if idx is None else int(idx),
+    )
 
-    return gen_key, batch_kind, idx_key
 
-
-def group_batches(rows: list[dict[str, Any]]) -> list[tuple[tuple[int | None, str], list[dict[str, Any]]]]:
-    grouped: dict[tuple[int | None, str], list[dict[str, Any]]] = defaultdict(list)
-
+def group_batches(
+    rows: list[dict[str, Any]],
+) -> list[tuple[tuple[int | None, str], list[dict[str, Any]]]]:
+    grouped = defaultdict(list)
     for row in rows:
         grouped[(row["generation"], row["case_type"])].append(row)
 
-    def key_fn(item: tuple[tuple[int | None, str], list[dict[str, Any]]]) -> tuple[int, int]:
-        (gen, case_type), _batch_rows = item
-
-        if case_type == "reference":
-            return -1, 0
-
-        gen_key = 10**12 if gen is None else int(gen)
-
-        if case_type == "pop":
-            kind = 1
-        elif case_type == "gen":
-            kind = 2
-        else:
-            kind = 9
-
-        return gen_key, kind
-
-    out = []
-
-    for batch_key, batch_rows in sorted(grouped.items(), key=key_fn):
-        out.append(
-            (
-                batch_key,
-                sorted(batch_rows, key=batch_sort_key),
-            )
-        )
-
-    return out
+    # Keep insertion order for batches tied on generation and case type priority.
+    keys = sorted(grouped, key=lambda key: batch_sort_key(grouped[key][0])[:2])
+    return [(key, sorted(grouped[key], key=batch_sort_key)) for key in keys]
 
 
 def reconstruct_cmocorr(
@@ -387,27 +315,14 @@ def reconstruct_cmocorr(
     initial_refs: set[str],
     cmocorr_enabled: bool,
 ) -> None:
-    """
-    Rekonstrukcja według logiki GA:
-
-    W fitness():
-    - dla całego batcha najpierw ustalany jest ref_path_i,
-    - cmocorr_enabled_i = cfg.cmocorr_enabled and ref_path_i is not None,
-    - potem batch leci równolegle,
-    - dopiero po zakończeniu case’y bez CMOCORR mogą zarejestrować nową referencję.
-
-    Wniosek:
-    - jeśli sygnatura była w known_refs PRZED batchem, case z energią i orbitalem miał CMOCORR,
-    - jeśli sygnatury nie było PRZED batchem, case nie miał CMOCORR, ale może dodać referencję dla następnych batchy.
-    """
+    """Only references known before a batch can be used by cases in that batch."""
 
     known_refs = set(initial_refs)
 
     for (_gen, case_type), batch_rows in group_batches(rows):
         refs_before_batch = set(known_refs)
 
-        # Bootstrap/reference case w Twoim kodzie jest liczony z cmocorr_enabled=False,
-        # więc nie doliczamy mu CMOCORR.
+        # The bootstrap calculation itself runs without CMOCORR.
         is_reference_batch = case_type == "reference"
 
         for row in batch_rows:
@@ -460,7 +375,6 @@ def reconstruct_cmocorr(
                 row["cmocorr_reason"] = "first_batch_for_signature_registers_reference_afterwards"
                 row["molcas_processes"] = int(row["main_molcas_attempted"])
 
-        # Po batchu rejestrują się nowe referencje z udanych case'ów.
         for row in batch_rows:
             sig = row["mask_signature"]
 
@@ -549,24 +463,19 @@ def write_csv(rows: list[dict[str, Any]], path: Path) -> None:
         "generation",
         "case_type",
         "case_idx",
-
         "params_file",
         "mask_signature",
         "mask_len",
-
         "has_run_out",
         "has_energy_txt",
         "has_input_rasorb",
         "has_input_status",
-
         "main_molcas_attempted",
         "main_status",
         "energy",
-
         "eligible_as_reference",
         "cmocorr_reconstructed",
         "cmocorr_reason",
-
         "molcas_processes",
     ]
 
@@ -576,7 +485,9 @@ def write_csv(rows: list[dict[str, Any]], path: Path) -> None:
         writer.writerows(rows)
 
 
-def write_json_summary(rows: list[dict[str, Any]], root: Path, initial_refs: set[str], path: Path) -> None:
+def write_json_summary(
+    rows: list[dict[str, Any]], root: Path, initial_refs: set[str], path: Path
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
 
     main_status_counts = Counter(row["main_status"] for row in rows)
@@ -646,18 +557,8 @@ def print_no_cmocorr_cases(rows: list[dict[str, Any]]) -> None:
 
 
 def infer_full_mask_signature(rows: list[dict[str, Any]]) -> str:
-    max_len = 0
-
-    for row in rows:
-        sig = row["mask_signature"]
-
-        if sig:
-            max_len = max(max_len, len(sig))
-
-    if max_len <= 0:
-        return ""
-
-    return "1" * max_len
+    lengths = (len(row["mask_signature"]) for row in rows if row["mask_signature"])
+    return "1" * max(lengths, default=0)
 
 
 def main() -> int:
@@ -734,8 +635,7 @@ def main() -> int:
 
     initial_refs = read_initial_reference_signatures(root)
 
-    # Jeśli reference_sig_*.orb zniknęły, ale używasz domyślnego bootstrapu,
-    # to pełna maska jest pierwszą referencją.
+    # Infer the full bootstrap mask if saved orbital files were removed.
     if not initial_refs and not args.no_assume_full_mask_reference:
         full_sig = infer_full_mask_signature(rows)
 

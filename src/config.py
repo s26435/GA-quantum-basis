@@ -1,94 +1,84 @@
-from dataclasses import dataclass, asdict
-from typing import Optional, Tuple
-from .globals import BLOCKS, DEFAULT_WORK_ROOT, DEFAULT_REFERENCE_DIR
-
-from pathlib import Path
 import json
+import os
+import sys
+from dataclasses import asdict, dataclass
+from pathlib import Path
 
-@dataclass()
+from .globals import BASE_DIR, BLOCKS, DEFAULT_REFERENCE_DIR, DEFAULT_WORK_ROOT
+
+
+@dataclass
 class GA_cfg:
-    # true value of energy - used in early stopping, may be None
-    ground_truth: Optional[float] = None
-    error_ground_truth: Optional[float] = None
-    # GA
+    ground_truth: float | None = None
+    error_ground_truth: float | None = None
     population_size: int = 30
     device: str = "cpu"
     generations: int = 1000
     genome_size: int = sum(BLOCKS)
+    blocks: tuple[int, ...] | None = None
+    input_path: str = str(BASE_DIR / "INPUT")
 
-    # when mask will be smaller then that algorithm will give it penalty
     min_mask_size: int = 19
 
-    # mask weight multiplier
-    start_lambda: float = 5e-2 
+    start_lambda: float = 5e-2
     end_lambda: float = 5e-3
-    error_start: float = 5e-1 
-    error_end:float = 3e-4
+    error_start: float = 5e-1
+    error_end: float = 3e-4
 
-    # ga auto stops when error is lower
-    error_threshold_early_stopping: float = 1e-6 
+    error_threshold_early_stopping: float = 1e-6
     early_stopping_patience: int = 500
 
-    # GA FUNCTIONS
+    # Genetic operators
     elite_frac: float = 0.2
     tournament_k: int = 3
     crossover_p: float = 0.9
-    # exponent mutation probability
     mutation_p: float = 0.6
-    # strenght of mutation
     mutation_sigma: float = 10
-    # mask mutation probability
     mask_flip_p: float = 0.01
 
-    # GENERATOR PARAMETERS
-    # latent space size
+    # Population generator
     zdim: int = 16
-    # % generated genomes in population
     gen_percent: float = 0.3
 
-    # generator training
     lr: float = 1e-3
     weight_decay: float = 1e-4
-    local_max_workers: int = 15
 
-    # directories
-    work_root: str = str(
-        DEFAULT_WORK_ROOT
-    )  # "/home/tezriem/Documents/GA-quantum-basis/workspace"
-    python_bin: str = "/home/jwolski/GA-quantum-basis/.venv/bin/python"
-    molcas_cmd: str = "molcas"
-    molcas_root: str = "/home/jwolski/8.6.NEW.Valera.Valence.gradient.cmocorr/"
-    molcas_dir: str = "/home/jwolski/8.6.NEW.Valera.Valence.gradient.cmocorr/"
-    # CMOCORR
+    # Execution
+    local_max_workers: int = int(os.environ.get("GA_LOCAL_WORKERS", "15"))
+    min_free_gib: float = float(os.environ.get("GA_MIN_FREE_GIB", "150"))
+
+    work_root: str = str(DEFAULT_WORK_ROOT)
+    python_bin: str = sys.executable
+    molcas_cmd: str = os.environ.get("GA_MOLCAS_CMD", "molcas")
+    molcas_root: str = os.environ.get("MOLCAS", "")
+    molcas_dir: str = molcas_root
+
     cmocorr_enabled: bool = True
-    cmocorr_ref_orb: Optional[str] = None
+    cmocorr_ref_orb: str | None = None
     cmocorr_bootstrap_from_seed: bool = True
-    cmocorr_reference_dir: str = str(
-        DEFAULT_REFERENCE_DIR
-    )  # "/home/tezriem/Documents/GA-quantum-basis/workspace/reference"
+    cmocorr_reference_dir: str = str(DEFAULT_REFERENCE_DIR)
     include_orginal_seed: bool = False
-    
+
     cmocorr_t1: float = 0.90
     cmocorr_t2: float = 0.95
     cmocorr_lambda: float = 1e-6
     cmocorr_fail_penalty: float = 1e4
 
-    # logging
     log_level: int = 1
 
-    # cache storage
-    db_path: str = "cache/energy.sqlite"  # ca = "cache/energy_ca.sqlite"
+    db_path: str = os.environ.get("GA_DB_PATH", "cache/energy.sqlite")
 
-    # model storage
     model_from_file: bool = False
-    model_load_path: str = "model_be.ckpt"  #  ca = "model_ca.ckpt"
+    model_load_path: str = "model_be.ckpt"
     model_save_path: str = "model_be.ckpt"
 
-    energy_run_timeout: int = 60*5
+    energy_run_timeout: int = 60 * 5
+
 
 def save_config(config, path: str):
     with open(path, "w", encoding="utf-8") as f:
         json.dump(asdict(config), f, indent=4)
+
 
 def load_config(path: str | Path) -> GA_cfg:
     with open(path, "r") as f:

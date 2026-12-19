@@ -1,8 +1,6 @@
 import re
 import sys
 from pathlib import Path
-from typing import Optional
-
 
 FLOAT = r"[-+]?(?:\d+\.\d*|\.\d+|\d+)(?:[EeDd][-+]?\d+)?"
 
@@ -103,7 +101,7 @@ def parse_method_energy(lines: list[str], method: str) -> float | None:
     return average_roots(collect_root_energies(lines, method))
 
 
-def main_with_return(path: Path | str) -> Optional[float]:
+def main_with_return(path: Path | str) -> float | None:
     path = Path(path)
 
     if not path.exists():
@@ -114,21 +112,14 @@ def main_with_return(path: Path | str) -> Optional[float]:
     if HARD_FATAL.search(txt) or reference_weight_too_small(txt):
         return None
 
-    official_lines = [
-        line for line in txt.splitlines() if line.lstrip().startswith("::")
-    ]
+    official_lines = [line for line in txt.splitlines() if line.lstrip().startswith("::")]
 
     caspt2_energy = parse_method_energy(official_lines, "CASPT2")
 
     if caspt2_energy is not None:
         return caspt2_energy
 
-    rasscf_energy = parse_method_energy(official_lines, "RASSCF")
-
-    if rasscf_energy is not None:
-        return rasscf_energy
-
-    return None
+    return parse_method_energy(official_lines, "RASSCF")
 
 
 def main() -> int:
@@ -137,35 +128,12 @@ def main() -> int:
         return 2
 
     path = Path(sys.argv[1])
-
     if not path.exists():
         print("nan")
         return 2
-
-    txt = path.read_text(errors="ignore")
-
-    if HARD_FATAL.search(txt) or reference_weight_too_small(txt):
-        print("nan")
-        return 1
-
-    official_lines = [
-        line for line in txt.splitlines() if line.lstrip().startswith("::")
-    ]
-
-    caspt2_energy = parse_method_energy(official_lines, "CASPT2")
-
-    if caspt2_energy is not None:
-        print(caspt2_energy)
-        return 0
-
-    rasscf_energy = parse_method_energy(official_lines, "RASSCF")
-
-    if rasscf_energy is not None:
-        print(rasscf_energy)
-        return 0
-
-    print("nan")
-    return 1
+    energy = main_with_return(path)
+    print("nan" if energy is None else energy)
+    return 1 if energy is None else 0
 
 
 if __name__ == "__main__":
