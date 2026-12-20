@@ -16,7 +16,7 @@ These commands use **Bash on Linux**. Run each block in order in the same termin
 <a id="cosmos"></a>
 ### A. COSMOS — from setup to results
 
-[run.slurm](run.slurm) submits **one task on one node with 16 CPUs**. This walkthrough uses calcium (Ca).
+[run.slurm](run.slurm) requests **two nodes with 16 MPI ranks per node** by default. This walkthrough uses calcium (Ca).
 
 #### 1. Open the project directory
 
@@ -55,13 +55,15 @@ export GA_RESULT_ROOT=/lunarc/nobackup/projects/omolcas/jwolski/results
 
 "$GA_PYTHON" --version
 "$GA_PYTHON" -c 'import torch, numpy, matplotlib; print("Import OK")'
-ls -l "$GA_MOLCAS_ROOT/bin/cmocorr.exe" "$GA_MOLCAS_ROOT/Tools/pymolcas/pymolcas.py"
+ls -l "$GA_MOLCAS_ROOT/bin/cmocorr.exe"
+ls -l "$GA_MOLCAS_ROOT/molcas" "$GA_MOLCAS_ROOT/bin/molcas" "$GA_MOLCAS_ROOT/sbin/molcas.driver" 2>/dev/null
+type -P molcas
 mkdir -p "$GA_RESULT_ROOT"
 test -w "$GA_RESULT_ROOT" && echo "Write access OK"
 df -h "$GA_RESULT_ROOT"
 ```
 
-Look for Python 3.10 or later, the messages `Import OK` and `Write access OK`, and both MOLCAS files. Check your project quota separately because `df` reports free space across the filesystem. The batch script loads HDF5 and uses `rsync` on the compute node.
+Look for Python 3.10 or later, the messages `Import OK` and `Write access OK`, and the CMOCORR executable. The batch script looks for `molcas` in the installation root, then `bin/molcas`, `sbin/molcas.driver` and finally `molcas` on the job’s `PATH`. Only one needs to exist. To select a specific commercial MOLCAS driver, export `GA_MOLCAS_CMD` with its absolute path before submission. Verify the `MOLCAS driver:` line in the job log. The script does not invoke `Tools/pymolcas/pymolcas.py` directly. Check your project quota separately because `df` reports free space across the filesystem. The batch script loads `GCC/12.2.0 OpenMPI/4.1.4 HDF5` in that order. Use `module spider HDF5` to find compatible combinations. Override the defaults with `GA_GCC_MODULE`, `GA_MPI_MODULE` and `GA_HDF5_MODULE` if your MOLCAS or mpi4py installation requires a different combination. The script uses `rsync` on the compute node.
 
 #### 3. Validate the basis before starting calculations
 
@@ -170,7 +172,7 @@ $GA_RESULT_ROOT/
         └── workspace/
 ```
 
-Every run gets its own directory, including each array task. The script copies the entire run to `.partial`, checks directory contents and file checksums with `rsync`, then renames the verified copy to `results`. It removes its private scratch directory only after both the program and verification succeed. The project and other runs are left untouched.
+Every run gets its own directory, including each array task. MPI writes directly into `.partial` on shared storage. Only the SQLite cache is copied from local scratch. Single-task runs copy the entire run from scratch. The script verifies transferred files with `rsync` checksums before renaming `.partial` to `results`. It removes its private scratch directory only after both the program and verification succeed. The project and other runs are left untouched.
 
 **Allow time for the transfer within the job limit.** If the copy or checksum check fails, the script exits with code 74 and leaves the original files in place. COSMOS clears local scratch when a job ends. The entry in `slurm_save_files` allows the cluster to attempt recovery after an interruption. See the [LUNARC local disk guide](https://lunarc-documentation.readthedocs.io/en/latest/manual/submitting_jobs/manual_local_disk/).
 
@@ -243,7 +245,7 @@ The shortest command is `python main.py`. It uses the project-root `INPUT` file,
 MPI distributes one experiment across multiple processes. Install `mpi4py` against a compatible MPI implementation. On a cluster, use allocated nodes with a shared working directory and matching paths to the project, Python and MOLCAS. This example assumes an active Python environment and an available `mpiexec` launcher.
 
 ```bash
-python -m pip install -r requirements-mpi.txt
+python -m pip install mpi4py
 mpiexec -n 3 python smoke_parallel.py --mpi
 ```
 
@@ -253,7 +255,13 @@ After the test passes, use a 16-process allocation with a real MOLCAS installati
 mpiexec -n 16 python main.py --mpi --input templates/INPUT_SI
 ```
 
-Rank 0 runs the GA, training and SQLite. The other 15 ranks evaluate MOLCAS cases. MPI mode needs at least two ranks. For SQLite in WAL mode, point `GA_DB_PATH` to local storage on rank 0. Give each experiment a separate working directory and `GA_WORK_ROOT`. The supplied COSMOS script uses node-local scratch and rejects `--mpi`. Multi-node runs require a separate launch script configured for your cluster.
+Rank 0 runs the GA, training and SQLite. The other 15 ranks evaluate MOLCAS cases. MPI mode needs at least two ranks. For SQLite in WAL mode, point `GA_DB_PATH` to local storage on rank 0. Give each experiment a separate working directory and `GA_WORK_ROOT`. On COSMOS, `run.slurm` selects MPI automatically for multiple tasks. The default 32 ranks provide one coordinator and 31 workers. All nodes must see the same writable and executable `GA_RESULT_ROOT`. Confirm that `MPI ranks per node` in the job log lists both hosts. Rank 0 must be on the batch host for cache transfer.
+
+To use the single-node local pool instead, override all task settings:
+
+```bash
+sbatch -N 1 -n 1 --ntasks-per-node=1 -c 16 run.slurm --input templates/INPUT_CA
+```
 
 ## INPUT format and initial exponents
 
@@ -292,7 +300,7 @@ Defaults are defined in [src/config.py](src/config.py). The `config.json` file s
 | `gen_percent`, `zdim`, `lr`, `weight_decay` | 0.3, 16, 0.001 and 0.0001 |
 | `cmocorr_enabled`, `cmocorr_lambda` | Enabled, 0.000001 |
 | `early_stopping_patience`, `error_threshold_early_stopping` | 500 generations, 0.000001 |
-| `device`, `GA_LOCAL_WORKERS` | CPU, 15 local workers. On COSMOS the script uses the allocated CPU count. |
+| `device`, `GA_LOCAL_WORKERS` | CPU, 15 local workers. COSMOS uses the CPU count per task in single-task mode only. |
 | `energy_run_timeout` | 300 seconds for the main MOLCAS invocation |
 
 ## Reading results and using the tools

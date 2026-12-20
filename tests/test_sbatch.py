@@ -17,14 +17,21 @@ class BatchTests(unittest.TestCase):
         self.root = Path(tmp.name)
         self.scratch = self.root / "scratch"
         self.results = self.root / "results"
-        for directory in ("src", "templates", "seeds", "scratch", "bin", "Tools/pymolcas"):
+        for directory in ("src", "templates", "seeds", "scratch", "bin"):
             (self.root / directory).mkdir(parents=True)
-        for file in ("INPUT", "requirements.txt", "bin/cmocorr.exe", "Tools/pymolcas/pymolcas.py"):
+        for file in ("INPUT", "requirements.txt", "bin/cmocorr.exe"):
             (self.root / file).touch()
+        driver = self.root / "bin/molcas"
+        driver.write_text("#!/bin/sh\necho driver:$1\n")
+        driver.chmod(0o700)
         (self.root / "metrics.csv").write_text("previous")
         (self.root / "main.py").write_text("""
 import os
+import subprocess
 from pathlib import Path
+for name in ("INPUT", "cmocorr.input"):
+    output = subprocess.check_output([os.environ["GA_MOLCAS_CMD"], name], text=True)
+    assert output.strip() == os.environ.get("EXPECTED_DRIVER", "driver") + ":" + name
 assert os.environ["GA_LOCAL_WORKERS"] == "2"
 assert Path(os.environ["GA_WORK_ROOT"]) == Path.cwd() / "workspace"
 assert not Path("metrics.csv").exists()
@@ -35,16 +42,75 @@ Path("workspace/energy.txt").write_text("-50")
 raise SystemExit(int(os.getenv("PROGRAM_RC", 0)))
 """)
         self.env = dict(os.environ, SLURM_SUBMIT_DIR=str(self.root), SNIC_TMP=str(self.scratch),
-                        SLURM_JOB_ID="42", SLURM_CPUS_PER_TASK="2", SLURM_NNODES="1",
+                        SLURM_JOB_ID="42", SLURM_CPUS_PER_TASK="2", SLURM_NNODES="1", SLURM_JOB_NUM_NODES="1",
                         SLURM_NTASKS="1", GA_RESULT_ROOT=str(self.results),
-                        GA_MOLCAS_ROOT=str(self.root), GA_PYTHON=sys.executable)
+                        GA_MOLCAS_ROOT=str(self.root), GA_MOLCAS_CMD="", GA_PYTHON=sys.executable)
 
     def launch(self, token, **extra):
         return subprocess.Popen(
-            ["bash", "-c", 'module() { :; }; source "$0"', str(SCRIPT)],
+            ["bash", "-c", 'module() { echo "module $*"; }; source "$0"', str(SCRIPT)],
             env={**self.env, "TOKEN": token, **extra}, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, text=True,
         )
+
+    def test_sbin_molcas_driver(self):
+        driver = self.root / "sbin/molcas.driver"
+        driver.parent.mkdir()
+        (self.root / "bin/molcas").rename(driver)
+        job = self.launch("sbin")
+        output, _ = job.communicate(timeout=10)
+        self.assertEqual(job.returncode, 0, output)
+        self.assertIn(f"MOLCAS driver: {driver}", output)
+
+    def test_explicit_molcas_driver(self):
+        driver = self.root / "custom molcas"
+        driver.write_text("#!/bin/sh\necho custom:$1\n")
+        driver.chmod(0o700)
+        job = self.launch("test", GA_MOLCAS_CMD=str(driver), EXPECTED_DRIVER="custom")
+        output, _ = job.communicate(timeout=10)
+        self.assertEqual(job.returncode, 0, output)
+        self.assertIn(f"MOLCAS driver: {driver}", output)
+
+    def test_missing_explicit_driver_stops_before_calculations(self):
+        job = self.launch("test", GA_MOLCAS_CMD=str(self.root / "missing"))
+        output, _ = job.communicate(timeout=10)
+        self.assertEqual(job.returncode, 23, output)
+        self.assertFalse(self.results.exists())
+
+    def test_cosmos_module_order(self):
+        job = self.launch("modules", GA_GCC_MODULE="", GA_MPI_MODULE="", GA_HDF5_MODULE="")
+        output, _ = job.communicate(timeout=10)
+        self.assertEqual(job.returncode, 0, output)
+        loads = [line for line in output.splitlines() if line.startswith("module load ")]
+        self.assertEqual(loads, ["module load GCC/12.2.0 OpenMPI/4.1.4 HDF5"])
+
+    def test_unsupported_allocation_reports_counts(self):
+        for nodes, tasks in (("2", "1"), ("3", "2")):
+            with self.subTest(nodes=nodes, tasks=tasks):
+                job = self.launch("unused", SLURM_JOB_NUM_NODES=nodes, SLURM_NTASKS=tasks)
+                output, _ = job.communicate(timeout=10)
+                self.assertEqual(job.returncode, 2, output)
+                self.assertIn(f"nodes={nodes} tasks={tasks}", output)
+                self.assertFalse(self.results.exists())
+
+    def test_mpi_uses_shared_workspace_and_local_cache(self):
+        launcher = self.root / "bin/mpirun"
+        launcher.write_text("""#!/bin/bash
+set -eu
+[[ $1 == -np && $2 == 32 && $7 == main.py && $8 == --mpi ]]
+[[ $PWD == "$GA_RESULT_ROOT"/*/.partial && $GA_DB_PATH == "$SNIC_TMP"/* ]]
+echo energy > "$GA_DB_PATH"
+echo scores > metrics.csv
+""")
+        launcher.chmod(0o700)
+        job = self.launch("mpi", PATH=f"{self.root}/bin:{os.environ['PATH']}",
+                          SLURM_JOB_NUM_NODES="2", SLURM_NTASKS="32", SLURM_CPUS_PER_TASK="1")
+        output, _ = job.communicate(timeout=10)
+        self.assertEqual(job.returncode, 0, output)
+        run = next(self.results.glob("*/results"))
+        self.assertEqual((run / "cache/energy.sqlite").read_text().strip(), "energy")
+        self.assertEqual((run / "metrics.csv").read_text().strip(), "scores")
+        self.assertFalse(list(self.scratch.glob("ga_*")))
 
     def test_concurrent_jobs_and_cleanup(self):
         jobs = [self.launch(token) for token in ("one", "two")]
